@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.11.1
+// @version      0.12.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -24,7 +24,9 @@
  *  - zodra je het tabblad Dekking opent: dezelfde meldingenlijst ophalen en daarmee, samen met de al opgehaalde
  *    gebouwen en voertuigen, in je browser uitrekenen waar je dekking tekortkomt;
  *  - namen en opleidingen onthouden van pagina's die JIJ opent;
- *  - onthouden wie JIJ op een opleiding zet, en melden wanneer die klaar is.
+ *  - onthouden wie JIJ op een opleiding zet, en melden wanneer die klaar is;
+ *  - per ingelezen post onthouden hoe voertuigen en personeel ervoor stonden, en waarschuwen als dat is
+ *    veranderd terwijl de personeelslijst al dagen niet is ingelezen;
  *  - na jouw klik op Invullen of Aanvullen één formulier voor een inzetvoorstel openen en de velden
  *    alvast invullen. Opslaan doe je altijd zelf.
  * Wat dit script NIET doet: alarmeren, aannemen, opleiden, toewijzen, kopen, inzetvoorstellen opslaan, of uit zichzelf
@@ -106,7 +108,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.11.0', heads, columns: [], rows: [] };
+        const check = { version: '0.12.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -319,6 +321,7 @@
     let vehicles = [];
     let schoolings = [];
     let fetchedAt = 0;
+    let requestedAt = 0;
     let busy = false;
     let error = '';
 
@@ -384,6 +387,7 @@
         if (busy) return;
         busy = true;
         render();
+        const started = Date.now();
         try {
             const [b, v, s] = await Promise.all([
                 getList('/api/buildings'),
@@ -398,6 +402,8 @@
             vehicles = v;
             cover = null;
             fetchedAt = Date.now();
+            requestedAt = started;
+            takeSnapshots();
             error = '';
         } catch (e) {
             error = `Ophalen mislukt, ben je ingelogd in het spel? (${e.message})`;
@@ -406,7 +412,58 @@
         render();
     };
 
+    // ---------- Wijzigingen sinds het inlezen ----------
+
+    const DAY = 24 * 60 * 60 * 1000;
+    const staleDays = () => load('settings').staleDays ?? 3;
+    // Per voertuig: [buiten dienst, aantal toegewezen personeelsleden]
+    const vehicleState = v => [v.fms_real === STATUS_UIT_DIENST ? 1 : 0, v.assigned_personnel_count ?? 0];
+
+    // Leg na het inlezen van een post de stand van de voertuigen vast. Alleen met gegevens die ná het
+    // inlezen zijn opgehaald, anders lijkt een wijziging van vlak daarvoor later een nieuwe wijziging.
+    const takeSnapshots = () => {
+        const trainings = load('trainings');
+        const snapshots = load('snapshots');
+        const own = new Set(buildings.map(b => String(b.id)));
+        const todo = new Set(Object.keys(trainings).filter(id =>
+            own.has(id) && snapshots[id]?.at !== trainings[id].at && trainings[id].at <= requestedAt));
+        const gone = Object.keys(snapshots).filter(id => !own.has(id));
+        if (!todo.size && !gone.length) return;
+        gone.forEach(id => delete snapshots[id]);
+        todo.forEach(id => (snapshots[id] = { at: trainings[id].at, vehicles: {} }));
+        vehicles.forEach(v => {
+            if (todo.has(String(v.building_id))) snapshots[v.building_id].vehicles[v.id] = vehicleState(v);
+        });
+        save('snapshots', snapshots);
+    };
+
+    const findChanges = (post, current, snapshot, now) => {
+        const { learned } = post;
+        if (!learned) return [];
+        const amount = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+        const changes = [];
+        if (learned.staff !== post.staff) changes.push(`personeel van ${learned.staff} naar ${post.staff}`);
+        const finished = post.people.filter(x => x.end <= now && x.end > learned.at).length;
+        if (finished) changes.push(`${amount(finished, 'persoon', 'personen')} klaar met opleiding`);
+        if (snapshot?.at === learned.at) {
+            const old = snapshot.vehicles;
+            const ids = new Set(current.map(v => String(v.id)));
+            const kept = current.filter(v => old[v.id]).map(v => [old[v.id], vehicleState(v)]);
+            const added = current.length - kept.length;
+            const removed = Object.keys(old).filter(id => !ids.has(id)).length;
+            const service = kept.filter(([a, b]) => a[0] !== b[0]).length;
+            const assigned = kept.filter(([a, b]) => a[1] !== b[1]).length;
+            if (added) changes.push(`${amount(added, 'voertuig', 'voertuigen')} erbij`);
+            if (removed) changes.push(`${amount(removed, 'voertuig', 'voertuigen')} weg`);
+            if (service) changes.push(`${amount(service, 'voertuig', 'voertuigen')} in of buiten dienst gezet`);
+            if (assigned) changes.push(`toegewezen personeel anders bij ${amount(assigned, 'voertuig', 'voertuigen')}`);
+        }
+        return changes;
+    };
+
     const calculate = () => {
+        const snapshots = load('snapshots');
+        const staleAfter = staleDays() * DAY;
         const learnedVehicles = load('vehicleTypes');
         const learnedBuildings = load('buildingTypes');
         const trainings = load('trainings');
@@ -513,6 +570,8 @@
             const count = (list, name) =>
                 list.filter(x => sameCourse(x.course, name) === 2 || (BASE.o[x.course] ?? x.course) === name).length;
             post.hasLater = Object.keys(post.laterNeeds).length > 0;
+            post.changes = findChanges(post, byBuilding.get(b.id) ?? [], snapshots[b.id], now);
+            post.stale = post.changes.length > 0 && now - post.learned.at >= staleAfter;
             post.trainingShort = post.learned
                 ? [...new Set([...Object.keys(post.needs), ...Object.keys(post.laterNeeds)])]
                       .map(name => {
@@ -1335,13 +1394,20 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
 
     const TABS = [['posts', 'Posten en personeel'], ['trainings', 'Opleidingen'], ['presets', 'Inzetvoorstellen'], ['cover', 'Dekking']];
     const savedTab = load('view').tab;
-    const state = { tab: TABS.some(([id]) => id === savedTab) ? savedTab : 'posts', list: 'add', season: '', presetText: '', showIgnored: false, region: '', unit: '', coverView: 'map', showFree: false, allSteps: false, text: '', dispatch: '', type: '', shortOnly: false, waitOnly: false, sort: 'level', dir: -1, open: new Set() };
+    const state = { tab: TABS.some(([id]) => id === savedTab) ? savedTab : 'posts', list: 'add', season: '', presetText: '', showIgnored: false, region: '', unit: '', coverView: 'map', showFree: false, allSteps: false, text: '', dispatch: '', type: '', shortOnly: false, waitOnly: false, staleOnly: false, sort: 'level', dir: -1, open: new Set() };
     const button = el('button', { id: 'mko-btn', type: 'button', onclick: () => toggle(true) }, 'Overzicht');
     const status = el('span', { className: 'mko-muted' });
     const search = el('input', { type: 'search', placeholder: 'Zoek post of voertuig', oninput: e => { state.text = e.target.value.toLowerCase(); render(); } });
     const dispatchSelect = el('select', { onchange: e => { state.dispatch = e.target.value; render(); } });
     const typeSelect = el('select', { onchange: e => { state.type = e.target.value; render(); } });
     const shortBox = el('input', { type: 'checkbox', onchange: e => { state.shortOnly = e.target.checked; render(); } });
+    const staleBox = el('input', { type: 'checkbox', onchange: e => { state.staleOnly = e.target.checked; render(); } });
+    const daysInput = el('input', { type: 'number', min: 1, max: 90, value: staleDays(), onchange: e => {
+        const days = Math.min(90, Math.max(1, Math.round(+e.target.value) || 3));
+        e.target.value = days;
+        save('settings', { ...load('settings'), staleDays: days });
+        render();
+    } });
     const waitBox = el('input', { type: 'checkbox', onchange: e => { state.waitOnly = e.target.checked; render(); } });
     const body = el('div', { className: 'mko-body' });
     // Een vaste naam: nog een keer klikken haalt hetzelfde venster naar voren.
@@ -1358,7 +1424,9 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
     // Eén klik haalt één personeelslijst op. Bewust geen lus: scripts mogen geen massa's verzoeken doen.
     let queue = [];
     let reading = false;
-    const readNow = new Set();
+    // Tijdstip van de laatste poging, zodat een post die mislukt niet meteen terugkomt.
+    const readNow = new Map();
+    const justRead = id => Date.now() - (readNow.get(id) ?? 0) < 60 * 60 * 1000;
     const nextButton = el('button', {
         type: 'button',
         onkeydown: e => { if (e.repeat) e.preventDefault(); },
@@ -1380,7 +1448,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
                 nextStatus.className = 'mko-bad';
                 nextStatus.textContent = `${post.name} overgeslagen: ${e.message}`;
             }
-            readNow.add(post.id);
+            readNow.set(post.id, Date.now());
             reading = false;
             render();
         },
@@ -1397,7 +1465,9 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
     const postsBar = el('div', { className: 'mko-bar' }, search, dispatchSelect, typeSelect,
         el('label', {}, shortBox, ' Alleen posten met aandachtspunt'),
         el('label', {}, waitBox, ' Alleen voertuigen buiten dienst met opleidingseis'),
-        nextButton, nextStatus);
+                    el('label', {}, staleBox, ' Alleen gewijzigde posten met oude gegevens'),
+            el('label', {}, 'Waarschuw na ', daysInput, ' dagen'),
+            nextButton, nextStatus);
     const presetSearch = el('input', { type: 'search', placeholder: 'Zoek nummer, melding of voertuig', oninput: e => { state.presetText = e.target.value.toLowerCase(); render(); } });
     const ignoredBox = el('input', { type: 'checkbox', onchange: e => { state.showIgnored = e.target.checked; render(); } });
     const seasonSelect = el('select', { 'aria-label': 'Seizoensmeldingen', onchange: e => { state.season = e.target.value; body.scrollTop = 0; render(); } },
@@ -1652,6 +1722,19 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         ['count', 'Voertuigen'], ['underAssigned', 'Niet vol toegewezen'], ['level', 'Opleidingen / aandacht'],
     ];
     const sortValue = (p, key) => (key === 'count' ? p.vehicles.length : p[key]);
+
+    const staleNotice = count => {
+        if (!count) return null;
+        const days = staleDays();
+        return el('div', { className: 'mko-box', role: 'status' },
+            el('b', {}, `⚠ ${count} ${count === 1 ? 'post is' : 'posten zijn'} gewijzigd en al ${days} ${days === 1 ? 'dag' : 'dagen'} of langer niet ingelezen. `),
+            'De opleidingsgegevens kunnen daar verouderd zijn. "Lees volgende post in" begint met deze posten. ',
+            el('button', { type: 'button', onclick: () => {
+                state.staleOnly = !state.staleOnly;
+                staleBox.checked = state.staleOnly;
+                render();
+            } }, state.staleOnly ? 'Toon weer alle posten' : 'Toon alleen deze posten'));
+    };
 
     const unknownBox = unknown => {
         if (!unknown.length) return null;
@@ -2011,7 +2094,8 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             : error || (fetchedAt ? `Bijgewerkt om ${new Date(fetchedAt).toLocaleTimeString('nl-NL')}` : '');
         status.className = error && !busy ? 'mko-bad' : 'mko-muted';
         const running = schoolingBox(all);
-        const counts = { posts: urgent && `${urgent} tekort`, trainings: [runningTotal && `${runningTotal} lopend`, doneCount && `${doneCount} klaar`].filter(Boolean).join(', '), presets: presets && missions && comparePresets().add.filter(r => !r.ignored).length };
+        const staleCount = posts.filter(p => p.stale).length;
+        const counts = { posts: [urgent && `${urgent} tekort`, staleCount && `${staleCount} opnieuw inlezen`].filter(Boolean).join(', '), trainings: [runningTotal && `${runningTotal} lopend`, doneCount && `${doneCount} klaar`].filter(Boolean).join(', '), presets: presets && missions && comparePresets().add.filter(r => !r.ignored).length };
         TABS.forEach(([id, label], i) => {
             tabButtons[i].textContent = counts[id] ? `${label} (${counts[id]})` : label;
             tabButtons[i].setAttribute('aria-selected', String(id === state.tab));
@@ -2043,8 +2127,9 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             .filter(p =>
                 (!state.dispatch || p.dispatch === state.dispatch) &&
                 (!state.type || p.type === state.type) &&
-                (!state.shortOnly || p.level > 0) &&
+                (!state.shortOnly || p.level > 0 || p.stale) &&
                 (!state.waitOnly || p.hasLater) &&
+                (!state.staleOnly || p.stale) &&
                 (!state.text || [p.name, ...p.vehicles.flatMap(v => [v.name, v.type, v.own ?? ''])]
                     .some(t => t.toLowerCase().includes(state.text))))
             .sort((a, b) => {
@@ -2055,11 +2140,11 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
 
         // Alleen posten waar opleidingen ertoe doen en waarvan de gegevens ontbreken of verouderd zijn.
         const outdated = p =>
-            !p.learned || p.learned.reread || p.learned.staff !== p.staff ||
+            !p.learned || p.stale || p.learned.reread || p.learned.staff !== p.staff ||
             p.people.some(x => x.end <= Date.now() && x.end > p.learned.at);
         queue = shown
-            .filter(p => (p.learned?.reread || p.hasLater || Object.keys(p.needs).length) && !readNow.has(p.id) && outdated(p))
-            .sort((a, b) => !!a.learned - !!b.learned || a.name.localeCompare(b.name, 'nl', { numeric: true }));
+            .filter(p => (p.stale || p.learned?.reread || p.hasLater || Object.keys(p.needs).length) && !justRead(p.id) && outdated(p))
+            .sort((a, b) => b.stale - a.stale || !!a.learned - !!b.learned || a.name.localeCompare(b.name, 'nl', { numeric: true }));
         nextButton.disabled = reading || !queue.length;
         nextButton.textContent = queue.length ? `Lees volgende post in (nog ${queue.length})` : 'Alle posten ingelezen';
 
@@ -2077,7 +2162,8 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
                     el('button', { type: 'button', 'aria-expanded': String(open), title: 'Voertuigen tonen', onclick: () => {
                         open ? state.open.delete(p.id) : state.open.add(p.id);
                         render();
-                    } }, open ? '−' : '+'), ' ', link(`/buildings/${p.id}`, p.name)),
+                    } }, open ? '−' : '+'), ' ', link(`/buildings/${p.id}`, p.name),
+                    p.stale ? el('div', { className: 'mko-warn' }, `⚠ Gewijzigd, ${Math.floor((Date.now() - p.learned.at) / DAY)} dagen geleden ingelezen: ${p.changes.join(', ')}`) : null),
                 el('td', {}, p.type),
                 el('td', { className: p.staff < p.min ? 'mko-bad' : p.staff < p.max ? 'mko-warn' : '' },
                     `${p.staff}${p.target ? ` (doel ${p.target})` : ''}`),
@@ -2090,7 +2176,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
 
         const scroll = body.scrollTop;
         body.replaceChildren(
-            ...[unknownBox(unknown),
+            ...[staleNotice(staleCount), unknownBox(unknown),
                 el('p', { className: 'mko-muted' },
                     `${shown.length} van ${posts.length} posten. Rood: te weinig personeel of opleidingen voor de minimale bezetting. Oranje: niet alles is vol te bezetten, voor voertuigen buiten dienst ontbreken opleidingen, of er is een onbekend type. Voertuigen buiten dienst (status 6) tellen niet mee bij personeel, maar wel in het tekort aan opleidingen.`),
                 el('table', {}, el('thead', {}, head), el('tbody', {}, ...rows))].filter(Boolean));
