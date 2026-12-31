@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.13.0
+// @version      0.15.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -22,7 +22,8 @@
  *    eens per 12 uur) en je eigen inzetvoorstellen met hun categorieën (/api/v1/aaos en /api/v1/aao_categories) ophalen en die vergelijken. Je eigen
  *    voorstellen worden opnieuw opgehaald als je er een opslaat, of als ze ouder zijn dan 5 minuten;
  *  - zodra je het tabblad Dekking opent: dezelfde meldingenlijst ophalen en daarmee, samen met de al opgehaalde
- *    gebouwen en voertuigen, in je browser uitrekenen waar je dekking tekortkomt;
+ *    gebouwen en voertuigen, in je browser uitrekenen waar je dekking tekortkomt. Ook je eigen POI's (/pois/pois_json)
+ *    worden daarvoor opgehaald, hooguit eens per uur of als je op Vernieuwen klikt;
  *  - namen en opleidingen onthouden van pagina's die JIJ opent;
  *  - onthouden wie JIJ op een opleiding zet, en melden wanneer die klaar is;
  *  - per ingelezen post onthouden hoe voertuigen en personeel ervoor stonden, en waarschuwen als dat is
@@ -108,7 +109,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.13.0', heads, columns: [], rows: [] };
+        const check = { version: '0.15.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -646,7 +647,31 @@
         }).finally(() => (missionsLoading = null));
         return missionsLoading;
     };
+    // Eigen POI's: [{ lat, lon, caption }]. Lukt het ophalen niet, dan rekent Dekking alleen met het landschap.
+    const HOUR = 60 * 60 * 1000;
+    let pois = null;
+    let poisTotal = 0;
+    let poisTriedAt = 0;
+    let poiError = '';
+    const loadPois = async () => {
+        if (Date.now() - poisTriedAt < (poiError ? MAX_AGE : HOUR)) return;
+        poisTriedAt = Date.now();
+        try {
+            const res = await fetch('/pois/pois_json', { headers: { Accept: 'application/json' } });
+            if (!res.ok) throw new Error(`fout ${res.status}`);
+            const { data, paging_info: paging } = await res.json();
+            if (!Array.isArray(data)) throw new Error('onverwachte gegevens');
+            pois = data.map(p => ({ lat: +p.latitude, lon: +p.longitude, caption: clean(p.caption) })).filter(p => p.caption && isFinite(p.lat) && isFinite(p.lon));
+            poisTotal = paging?.count_total ?? pois.length;
+            poiError = '';
+            cover = null;
+        } catch (e) {
+            poiError = `POI's ophalen mislukt (${e.message}). Dekking rekent nu alleen met het landschap.`;
+        }
+        render();
+    };
     const loadCover = async () => {
+        loadPois();
         // Na een fout pas na 5 minuten opnieuw, tenzij de speler zelf op Vernieuwen klikt.
         if (missionError && Date.now() - missionsTriedAt < MAX_AGE) return;
         missionsTriedAt = Date.now();
@@ -887,6 +912,10 @@
     };
     // POI's uit de meldingenlijst die bij een landschap horen. Andere POI's kunnen overal voorkomen.
     const POI_LAND = { Meer: 1, Rivier: 1, Sloot: 1, Jachthaven: 1, Pontsteiger: 1, Strand: 2, Strandopgang: 2, Duinen: 8, Bos: 8 };
+    // Vliegvelden en vliegbases (OurAirports, publiek domein), zonder zweefvliegvelden.
+    const AIRFIELDS = [['Ameland', 53.454, 5.678], ['Schiphol', 52.309, 4.764], ['Budel', 51.255, 5.601], ['Maastricht Aachen', 50.911, 5.769], ['Deelen', 52.061, 5.873], ['Drachten', 53.118, 6.127], ['Eindhoven', 51.450, 5.375], ['Eelde', 53.119, 6.578], ['Gilze-Rijen', 51.567, 4.932], ['Hoogeveen', 52.731, 6.516], ['Hilversum', 52.192, 5.147], ['De Kooy', 52.923, 4.781], ['Lelystad', 52.453, 5.515], ['Leeuwarden', 53.229, 5.761], ['Midden-Zeeland', 51.512, 3.731], ['Oostwold', 53.209, 7.033], ['Rotterdam The Hague', 51.957, 4.437], ['Breda', 51.555, 4.553], ['Stadskanaal', 52.999, 7.023], ['Teuge', 52.243, 6.050], ['Twente', 52.276, 6.889], ['Texel', 53.115, 4.831], ['Volkel', 51.657, 5.708], ['Woensdrecht', 51.449, 4.342]].map(([caption, lat, lon]) => ({ caption, lat, lon }));
+    // Deze eenheden zijn alleen nodig bij een vliegveld.
+    const AIRPORT = new Set(['arff', 'elw_airport']);
     // Zo ver mag een eenheid hooguit van een melding staan, ook als je een ruimere norm invult.
     const MAX_KM = 60;
     // Gebouwtypen waar een voertuigtype kan staan. Wat hier niet staat, hoort in een brandweerkazerne (0, 17).
@@ -1108,16 +1137,29 @@
     };
 
     const landOf = unit => (LAND_OF[unit.key] ? LANDS[LAND_OF[unit.key]] : null);
-    const pointsFor = (region, unit) => {
-        const land = landOf(unit);
-        return !land ? region.points : region.lands & land[0] ? region.land[LAND_OF[unit.key]] : [];
+    const placesOf = m => (m.place_array ?? []).filter(Boolean);
+    let airfields = null;
+    // Vliegvelden in de regio, plus je eigen vliegveld-POI's.
+    const airportsIn = region => {
+        airfields ??= AIRFIELDS.map(p => ({ ...p, region: regionOf(p) }));
+        return [...airfields.filter(p => p.region === region), ...region.pois.filter(p => p.caption.startsWith('Vliegveld'))];
     };
+    const pointsFor = (region, unit) => {
+        if (AIRPORT.has(unit.key)) return airportsIn(region);
+        const land = landOf(unit);
+        if (!land) return region.points;
+        // Geen landschap van betekenis, maar wel een POI die erbij hoort: dan telt die plek.
+        return region.lands & land[0] ? region.land[LAND_OF[unit.key]] : region.pois.filter(p => POI_LAND[p.caption] & land[0]);
+    };
+    const lacksText = unit => (AIRPORT.has(unit.key) ? 'vliegveld' : landOf(unit)?.[1] ?? '');
     // Veel water of natuur in de regio: reken op meer meldingen tegelijk.
     const landFactor = (region, unit) => (landOf(unit) && pointsFor(region, unit).length >= region.points.length * 0.3 ? 2 : 1);
-    // Meldingen met alleen natuurlijke POI's komen niet voor waar dat landschap ontbreekt.
-    const fitsLand = (m, region) => {
-        const places = (m.place_array ?? []).filter(Boolean);
-        return !places.length || places.some(p => !(p in POI_LAND) || region.lands & POI_LAND[p]);
+    // Eigen POI's zijn er maar beperkt. Daarom telt een melding met een POI overal mee waar het landschap past,
+    // ook zonder eigen POI: Dekking gaat over heel Nederland, en je eigen POI's komen er alleen bij.
+    const fitsPlace = (m, region) => {
+        const places = placesOf(m);
+        if (!places.length || m.additional?.allow_without_poi || region.pois.some(p => places.includes(p.caption))) return true;
+        return places.some(p => (p.startsWith('Vliegveld') ? airportsIn(region).length : !(p in POI_LAND) || region.lands & POI_LAND[p]));
     };
 
     const normOf = unit => {
@@ -1199,10 +1241,15 @@
             return [u.key, { share: found.length ? asks.length / found.length : 0, asks: asks.length, typical: asks[Math.ceil(asks.length * 0.9) - 1] ?? 0, top: asks.at(-1) ?? 0 }];
         }));
 
+        // Je eigen POI's per regio, en per eenheid de POI's waar meldingen om die eenheid kunnen vragen.
+        const placed = (pois ?? []).map(p => ({ ...p, region: regionOf(p) }));
+        REGIONS.forEach(r => (r.pois = placed.filter(p => p.region === r)));
+        const placesFor = new Map(ALL_UNITS.map(u => [u.key, new Set(u.homes ? [] : possible.filter(m => demandOf(m, u) > 0).flatMap(placesOf))]));
+
         const regions = REGIONS.map(region => {
             const own = posts.filter(p => p.region === region);
             const spawners = own.filter(p => p.enabled);
-            const found = possible.filter(m => fitsLand(m, region) && (!spawners.length || spawners.some(p => spawnAt(m, p))));
+            const found = possible.filter(m => fitsPlace(m, region) && (!spawners.length || spawners.some(p => spawnAt(m, p))));
             const demand = demandFor(found);
             const units = ALL_UNITS.map(unit => {
                 const norm = normOf(unit);
@@ -1212,7 +1259,11 @@
                 const area = pointsFor(region, unit);
                 const covered = area.filter(p => near.some(x => kmBetween(p, x.post) <= norm.km)).length;
                 // Het hele gebied moet binnen de uiterste afstand liggen, niet alleen 90%.
-                const far = area.filter(p => !at.some(x => x.n && kmBetween(p, x.post) <= MAX_KM)).length / (area.length || 1);
+                const spots = region.pois.filter(p => placesFor.get(unit.key).has(p.caption));
+                const reached = spots.filter(p => near.some(x => kmBetween(p, x.post) <= norm.km)).length;
+                const tooFar = list => list.filter(p => !at.some(x => x.n && kmBetween(p, x.post) <= MAX_KM)).length;
+                const far = tooFar(area) / (area.length || 1);
+                const spotsOk = reached >= spots.length * COVER_TARGET && !tooFar(spots);
                 // Bovenregionale eenheden mogen ook van buiten de regio komen.
                 const counts = x => (unit.tier === 'landelijk' ? kmBetween(x.post, region.center) <= norm.km : x.post.region === region);
                 const have = at.filter(counts).reduce((sum, x) => sum + x.n, 0);
@@ -1220,14 +1271,14 @@
                 const need = unit.homes ? 1 : Math.ceil(d.typical * norm.times * landFactor(region, unit));
                 const pct = area.length ? covered / area.length : 0;
                 const level = norm.off || !area.length || (!unit.homes && !d.asks) ? 'free'
-                    : pct >= COVER_TARGET && !far && have >= need ? 'ok'
+                    : pct >= COVER_TARGET && !far && spotsOk && have >= need ? 'ok'
                     : !have && pct < 0.05 ? 'none' : 'short';
-                return { unit, norm, demand: d, area, pct, far, have, waiting, need, level, missing: unit.homes ? 0 : Math.max(0, need - have) };
+                return { unit, norm, demand: d, area, spots, reached, pct, far, have, waiting, need, level, missing: unit.homes ? 0 : Math.max(0, need - have) };
             });
             const judged = units.filter(u => u.level !== 'free');
             return { region, posts: own, missions: found.length, units, judged: judged.length, ok: judged.filter(u => u.level === 'ok').length, none: judged.filter(u => u.level === 'none').length };
         });
-        cover = { posts, regions, unitAt, owned, list, counts };
+        cover = { posts, regions, unitAt, owned, list, counts, placesFor, pois: placed };
         return cover;
     };
 
@@ -1268,7 +1319,8 @@
                 return options.find(o => !o.ext) ?? options[0] ?? null;
             };
             const at = unitAt.get(unit.key).filter(x => x.n).map(x => x.post);
-            const { area } = u;
+            // Zowel het gebied als je eigen POI's moeten binnen bereik komen.
+            const area = AIRPORT.has(unit.key) ? u.area : [...u.area, ...u.spots.filter(p => !u.area.includes(p))];
             const size = area.length;
             let extra = u.missing;
             const placed = [...at];
@@ -1393,6 +1445,8 @@ h3{font-size:15px;margin:14px 0 6px}
 path.plain{fill:var(--alt);stroke:var(--border);stroke-width:.35}
 path.s0{fill:var(--s0)}path.s1{fill:var(--s1)}path.s2{fill:var(--s2)}path.s3{fill:var(--s3)}path.s4{fill:var(--s4)}
 path.mko-yes{fill:var(--yes);pointer-events:none}path.mko-no{fill:var(--no);pointer-events:none}
+path.mko-poi{fill:var(--bg);stroke:var(--fg);stroke-width:.3}path.mko-poi.late{fill:var(--bad);stroke:var(--bg)}
+i.mko-poi{background:var(--bg);border-color:var(--fg);border-radius:0;width:9px;height:9px;transform:rotate(45deg)}i.mko-poi.late{background:var(--bad)}
 circle.mko-dot{fill:var(--dot);stroke:var(--bg);stroke-width:.25}
 figcaption{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:8px;color:var(--muted)}
 .mko-key{display:inline-flex;align-items:center;gap:5px}
@@ -1493,14 +1547,14 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
     const unitSelect = el('select', { 'aria-label': 'Eenheid', onchange: e => { state.unit = e.target.value; render(); } });
     const freeBox = el('input', { type: 'checkbox', onchange: e => { state.showFree = e.target.checked; render(); } });
     const freeLabel = el('label', {}, freeBox, ' Toon ook wat nu niet nodig is');
-    const coverButtons = [['map', 'Dekking'], ['missing', 'Nog niet in bezit'], ['layout', 'Meldkamers en regio\'s'], ['norms', 'Normen']]
+    const coverButtons = [['map', 'Dekking'], ['missing', 'Nog niet in bezit'], ['pois', 'POI\'s'], ['layout', 'Meldkamers en regio\'s'], ['norms', 'Normen']]
         .map(([id, label]) => [id, el('button', { type: 'button', onclick: () => { state.coverView = id; body.scrollTop = 0; render(); } }, label)]);
     const coverBar = el('div', { className: 'mko-bar mko-chips' }, ...coverButtons.map(([, b]) => b), regionSelect, unitSelect, freeLabel);
     const panel = el('div', { id: 'mko', hidden: true, role: 'dialog', 'aria-label': 'Meldkamer Overzicht' },
         el('header', {},
             el('h2', {}, 'Meldkamer Overzicht'),
             status,
-            el('button', { type: 'button', onclick: () => { refresh(); if (state.tab === 'presets') loadPresets(true); if (state.tab === 'cover') { missionsTriedAt = 0; loadCover(); } } }, 'Vernieuwen'),
+            el('button', { type: 'button', onclick: () => { refresh(); if (state.tab === 'presets') loadPresets(true); if (state.tab === 'cover') { missionsTriedAt = poisTriedAt = 0; loadCover(); } } }, 'Vernieuwen'),
             standalone ? null : el('button', { type: 'button', onclick: openWindow }, 'Eigen venster'),
             el('button', { type: 'button', onclick: () => (standalone ? window.close() : toggle(false)) }, 'Sluiten')),
         el('div', { className: 'mko-tabs', role: 'tablist' }, ...tabButtons),
@@ -1887,7 +1941,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         model.regions.forEach(data => {
             const share = data.judged ? data.ok / data.judged : 0;
             const text = unit
-                ? `${data.region.name}: ${pointsFor(data.region, unit).length ? `${unit.name} dekt ${percent(data.units.find(u => u.unit === unit).pct)}` : `geen ${landOf(unit)[1]}`}`
+                ? `${data.region.name}: ${pointsFor(data.region, unit).length ? `${unit.name} dekt ${percent(data.units.find(u => u.unit === unit).pct)}` : `geen ${lacksText(unit)}`}`
                 : `${data.region.name}: ${data.ok} van ${data.judged} op orde, ${data.posts.length} gebouwen`;
             const fill = unit ? 'plain' : !data.posts.length ? 'plain' : `s${Math.min(4, Math.floor(share * 5))}`;
             map.append(svg('path', { d: shape(data.region), class: `mko-region ${fill}${chosen === data ? ' chosen' : ''}`, onclick: () => { state.region = data.region.name; body.scrollTop = 0; render(); } }, svg('title', {}, text)));
@@ -1903,13 +1957,25 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             map.append(svg('path', { d: cells.yes, class: 'mko-yes' }), svg('path', { d: cells.no, class: 'mko-no' }));
             model.regions.forEach(({ region }) => map.append(svg('path', { d: shape(region), class: 'mko-outline' })));
         }
+        const spots = [];
+        if (unit) {
+            const { km } = normOf(unit);
+            const at = model.unitAt.get(unit.key).filter(e => e.n);
+            const size = dot * 0.9;
+            model.pois.filter(p => model.placesFor.get(unit.key).has(p.caption)).filter(p => x(p) > left && x(p) < right && y(p) > top && y(p) < bottom).forEach(p => {
+                const late = !at.some(e => kmBetween(p, e.post) <= km);
+                spots.push({ late });
+                map.append(svg('path', { d: `M${x(p)},${y(p) - size}l${size},${size}l${-size},${size}l${-size},${-size}Z`, class: `mko-poi${late ? ' late' : ''}` }, svg('title', {}, `POI ${p.caption}${late ? `: verder dan ${km} km` : ''}`)));
+            });
+        }
         const dots = unit ? model.unitAt.get(unit.key).filter(e => e.n).map(e => ({ ...e.post, label: unit.homes ? e.post.name : `${e.post.name}: ${e.n}x ${unit.name}` }))
             : chosen ? chosen.posts.map(p => ({ ...p, label: `${p.name} (${p.dispatchName})` })) : [];
         dots.filter(p => { const px = x(p), py = y(p); return px > left && px < right && py > top && py < bottom; })
             .forEach(p => map.append(svg('circle', { cx: x(p), cy: y(p), r: dot, class: 'mko-dot' }, svg('title', {}, p.label))));
         const key = (cls, text) => el('span', { className: 'mko-key' }, el('i', { className: cls }), text);
         const legend = unit
-            ? [key('mko-yes', `Binnen ${normOf(unit).km} km`), key('mko-no', 'Buiten bereik'), landOf(unit) ? key('plain', `Telt niet mee: geen ${landOf(unit)[1]}`) : null, key('mko-dot', unit.homes ? 'Gebouw' : 'Post met deze eenheid')]
+            ? [key('mko-yes', `Binnen ${normOf(unit).km} km`), key('mko-no', 'Buiten bereik'), lacksText(unit) ? key('plain', `Telt niet mee: geen ${lacksText(unit)}`) : null,
+               spots.length ? key('mko-poi', 'Eigen POI binnen bereik') : null, spots.some(p => p.late) ? key('mko-poi late', 'Eigen POI buiten bereik') : null, key('mko-dot', unit.homes ? 'Gebouw' : 'Post met deze eenheid')]
             : [key('plain', 'Geen gebouwen'), key('s0', '0-20% op orde'), key('s1', '20-40%'), key('s2', '40-60%'), key('s3', '60-80%'), key('s4', '80-100%'), chosen ? key('mko-dot', 'Gebouw') : null];
         return el('figure', { className: 'mko-figure' }, map, el('figcaption', {}, ...legend.filter(Boolean)));
     };
@@ -1918,8 +1984,9 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         el('thead', {}, el('tr', {}, ...heads.map(h => el('th', {}, h)))), el('tbody', {}, ...rows));
     const areaText = u => {
         const land = landOf(u.unit);
-        if (!u.area.length) return `Geen ${land[1]} in deze regio`;
-        return `${percent(u.pct)}${land ? ` van ${land[2]}` : ''}${u.far ? `, ${u.far < 0.01 ? 'minder dan 1%' : percent(u.far)} verder dan ${MAX_KM} km` : ''}`;
+        if (!u.area.length) return `Geen ${lacksText(u.unit)} in deze regio`;
+        if (AIRPORT.has(u.unit.key)) return `${Math.round(u.pct * u.area.length)} van ${u.area.length} vliegvelden en vliegveld-POI's`;
+        return `${percent(u.pct)}${land ? ` van ${land[2]}` : ''}${u.far ? `, ${u.far < 0.01 ? 'minder dan 1%' : percent(u.far)} verder dan ${MAX_KM} km` : ''}${u.spots.length ? `, ${u.reached} van ${u.spots.length} POI's` : ''}`;
     };
     const levelCell = level => el('td', { className: `mko-nowrap ${LEVEL_TEXT[level][1]}` }, LEVEL_TEXT[level][0]);
 
@@ -2063,6 +2130,50 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         ];
     };
 
+    const coverPois = model => {
+        const intro = el('p', { className: 'mko-muted' }, 'Dekking kijkt naar heel Nederland: het hele gebied, het landschap en de vliegvelden, ook waar je geen POI hebt. Je eigen POI\'s zijn een extra controle op plekken waar zeker meldingen kunnen komen. Ze staan als ruitje op de kaart in Dekking, zodra je daar een eenheid kiest.');
+        if (!pois) return [el('p', { className: poiError ? 'mko-bad' : '' }, poiError || 'POI\'s ophalen...')];
+        const chosen = model.regions.find(r => r.region.name === state.region) ?? null;
+        const mine = chosen ? chosen.region.pois : model.pois;
+        const placed = new Set(mine.map(p => p.caption));
+        const withPlace = new Map();
+        model.list.forEach(x => placesOf(x.m).forEach(place => {
+            if (!withPlace.has(place)) withPlace.set(place, []);
+            withPlace.get(place).push(x);
+        }));
+        const amount = place => (withPlace.get(place) ?? []).filter(x => x.possible).length;
+        const rows = [...placed].map(caption => {
+            const list = mine.filter(p => p.caption === caption);
+            const late = UNITS.filter(u => !normOf(u).off && model.placesFor.get(u.key).has(caption)).map(u => {
+                const { km } = normOf(u);
+                const at = model.unitAt.get(u.key).filter(x => x.n);
+                return { u, km, n: list.filter(p => !at.some(x => kmBetween(p, x.post) <= km)).length };
+            }).filter(x => x.n).sort((a, b) => b.n - a.n);
+            return { caption, list, late, missions: amount(caption) };
+        }).sort((a, b) => b.late.length - a.late.length || b.list.length - a.list.length);
+        const lateText = r => r.late.map(x => `${x.u.name}${r.list.length > 1 ? ` (${x.n} van ${r.list.length})` : ''}`);
+        const missing = [...withPlace.keys()].filter(p => !placed.has(p)).map(p => ({ p, n: amount(p), later: withPlace.get(p).length - amount(p) })).sort((a, b) => b.n - a.n || b.later - a.later);
+        const hints = (chosen ? [chosen] : model.regions).filter(d => d.posts.length).flatMap(({ region }) =>
+            [[8, 'bos, heide of duinen', ['Bos', 'Duinen']], [1, 'water', ['Meer', 'Rivier', 'Sloot', 'Jachthaven', 'Pontsteiger']], [4, 'kust', ['Strand', 'Strandopgang', 'Duinen']]]
+                .filter(([bit, , names]) => region.lands & bit && !region.pois.some(p => names.includes(p.caption)))
+                .map(([, land, names]) => el('li', {}, `${region.name} heeft ${land}, maar nog geen POI van het type ${names.slice(0, 3).join(', ')}.`)));
+        return [
+            intro,
+            poisTotal > pois.length ? el('p', { className: 'mko-warn' }, `Het spel gaf ${pois.length} van je ${poisTotal} POI's door; de rest telt nog niet mee.`) : '',
+            el('h3', {}, `${chosen ? chosen.region.name : 'Heel Nederland'}: ${mine.length} eigen POI's`),
+            rows.length ? table(['POI', 'Aantal', 'Meldingen', 'Te ver weg volgens je normen'], rows.map(r => {
+                const texts = lateText(r);
+                return el('tr', {}, el('td', {}, r.caption), el('td', {}, String(r.list.length)), el('td', {}, String(r.missions)),
+                    texts.length ? el('td', {}, texts.length > 4 ? foldable(`poi:${r.caption}`, {}, `${texts.length} eenheden, zoals ${texts[0]}`, texts.join(', ')) : texts.join(', '))
+                        : el('td', { className: 'mko-good' }, '✓ Alles binnen bereik'));
+            })) : el('p', {}, 'Hier heb je nog geen eigen POI\'s.'),
+            hints.length ? el('h3', {}, 'Hier past nog een POI bij het landschap') : '',
+            hints.length ? el('ul', {}, ...hints) : '',
+            el('h3', {}, `POI-typen die je ${chosen ? 'hier niet' : 'nergens'} hebt: ${missing.length}`),
+            missing.length ? table(['POI', 'Meldingen die erbij horen', 'Later, na uitbreiden'], missing.map(x => el('tr', {}, el('td', {}, x.p), el('td', {}, String(x.n)), el('td', {}, String(x.later))))) : '',
+        ];
+    };
+
     const coverNorms = () => {
         const field = (unit, key, min) => el('input', { type: 'number', min, max: key === 'km' ? MAX_KM : 99, step: key === 'km' ? 1 : 0.5, value: normOf(unit)[key], 'aria-label': `${unit.name}: ${key === 'km' ? 'afstand in km' : 'meldingen tegelijk'}`, onchange: e => {
             const value = +e.target.value;
@@ -2075,10 +2186,10 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             });
         } });
         return [
-            el('p', { className: 'mko-muted' }, 'Een regio is op orde als 90% van het gebied binnen de afstand ligt, geen enkele plek verder dan 60 km van zo\'n eenheid ligt en je genoeg voertuigen hebt. Een afstand boven 60 km kun je niet invullen. De afstand is hemelsbreed, over de weg is het dus verder. Het aantal is wat 9 van de 10 meldingen in die regio vragen, keer het aantal zware meldingen dat je tegelijk wilt aankunnen. Bij bovenregionale eenheden tellen ook voertuigen buiten de regio mee. Eenheden voor water, kust en natuurbrand worden alleen beoordeeld waar dat landschap ligt. Beslaat het minstens 30% van de regio, dan rekent het script met twee keer zoveel meldingen tegelijk.'),
+            el('p', { className: 'mko-muted' }, 'Een regio is op orde als 90% van het gebied binnen de afstand ligt, minstens 90% van je eigen POI\'s die erom vragen ook, geen enkele plek verder dan 60 km van zo\'n eenheid ligt en je genoeg voertuigen hebt. Een afstand boven 60 km kun je niet invullen. De afstand is hemelsbreed, over de weg is het dus verder. Het aantal is wat 9 van de 10 meldingen in die regio vragen, keer het aantal zware meldingen dat je tegelijk wilt aankunnen. Bij bovenregionale eenheden tellen ook voertuigen buiten de regio mee. Eenheden voor water, kust en natuurbrand worden alleen beoordeeld waar dat landschap ligt. Beslaat het minstens 30% van de regio, dan rekent het script met twee keer zoveel meldingen tegelijk.'),
             el('p', {}, el('button', { type: 'button', onclick: () => saveCoverage(x => delete x.norms) }, 'Alle normen terug naar standaard')),
             table(['Eenheid', 'Groep', 'Waar nodig', 'Afstand (km)', 'Zware meldingen tegelijk', 'Meetellen'], ALL_UNITS.map(u => el('tr', {},
-                el('td', {}, u.name), el('td', {}, TIERS[u.tier]?.[0] ?? 'Gebouw'), el('td', {}, landOf(u)?.[2] ?? 'overal'), el('td', {}, field(u, 'km', 1)), el('td', {}, u.homes ? '' : field(u, 'times', 0.5)),
+                el('td', {}, u.name), el('td', {}, TIERS[u.tier]?.[0] ?? 'Gebouw'), el('td', {}, AIRPORT.has(u.key) ? 'vliegvelden' : landOf(u)?.[2] ?? 'overal'), el('td', {}, field(u, 'km', 1)), el('td', {}, u.homes ? '' : field(u, 'times', 0.5)),
                 el('td', {}, el('input', { type: 'checkbox', checked: !normOf(u).off, 'aria-label': `${u.name} meetellen`, onchange: e => {
                     const off = !e.target.checked;
                     saveCoverage(x => {
@@ -2094,7 +2205,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         const problem = missionError ? el('p', { className: 'mko-bad' }, missionError) : null;
         if (!missions) return [problem ?? el('p', {}, 'Meldingenlijst ophalen...')];
         const model = coverModel();
-        const views = { map: coverOverview, missing: coverMissing, layout: coverLayout, norms: coverNorms };
+        const views = { map: coverOverview, missing: coverMissing, layout: coverLayout, pois: coverPois, norms: coverNorms };
         return [problem, ...views[state.coverView](model)].filter(Boolean);
     };
 
@@ -2128,7 +2239,8 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         if (state.tab === 'cover') {
             coverButtons.forEach(([id, b]) => b.setAttribute('aria-pressed', String(id === state.coverView)));
             const map = state.coverView === 'map';
-            [regionSelect, unitSelect].forEach(x => (x.hidden = !map));
+            regionSelect.hidden = !map && state.coverView !== 'pois';
+            unitSelect.hidden = !map;
             freeLabel.hidden = !map || !state.region;
             const option = (current, value, text) => el('option', { value, selected: value === current }, text);
             regionSelect.replaceChildren(option(state.region, '', 'Heel Nederland'), ...REGIONS.map(r => option(state.region, r.name, r.name)));
@@ -2216,7 +2328,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             if (document.hidden) return;
             if (Date.now() - fetchedAt > MAX_AGE) refresh();
             if (state.tab === 'presets') loadPresets();
-            if (state.tab === 'cover' && Date.now() - missionsAt > 12 * 60 * 60 * 1000) loadCover();
+            if (state.tab === 'cover' && (Date.now() - missionsAt > 12 * HOUR || Date.now() - poisTriedAt > HOUR)) loadCover();
         };
         setInterval(update, 30 * 1000);
         document.addEventListener('visibilitychange', update);
