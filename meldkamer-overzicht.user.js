@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.12.0
+// @version      0.13.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -108,7 +108,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.12.0', heads, columns: [], rows: [] };
+        const check = { version: '0.13.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -461,6 +461,15 @@
         return changes;
     };
 
+    // hiring_automatic: automatisch werven aan of uit. hiring_phase: aantal dagen werving, 0 is geen werving.
+    const hiringOf = b => {
+        if (b.hiring_automatic === true) return { active: true, auto: true, text: 'Automatisch' };
+        if (b.hiring_phase > 0)
+            return { active: true, text: `Actief (${b.hiring_phase} ${b.hiring_phase === 1 ? 'dag' : 'dagen'})` };
+        if (b.hiring_automatic === undefined && b.hiring_phase === undefined) return { active: null, text: 'Onbekend' };
+        return { active: false, text: 'Niet actief' };
+    };
+
     const calculate = () => {
         const snapshots = load('snapshots');
         const staleAfter = staleDays() * DAY;
@@ -517,6 +526,7 @@
                 dispatch: names.get(b.leitstelle_building_id) ?? 'Geen meldkamer',
                 staff: b.personal_count ?? 0,
                 target: b.personal_count_target ?? 0,
+                hiring: hiringOf(b),
                 min: 0,
                 max: 0,
                 outOfService: 0,
@@ -525,8 +535,6 @@
                 people: people.filter(x => x.post === b.id),
                 needs: {},
                 laterNeeds: {},
-                laterMin: 0,
-                laterUnknown: false,
                 learned: trainings[b.id],
                 vehicles: [],
             };
@@ -548,19 +556,18 @@
                     needs: type.needs,
                     short,
                 });
+                // Het benodigde personeel telt alle voertuigen, ook die buiten dienst (status 6).
+                if (!type.known) post.incomplete = true;
+                post.min += Math.min(type.min, max || type.min);
+                post.max += max;
                 if (!active) {
                     post.outOfService++;
-                    if (!type.known) post.laterUnknown = true;
-                    post.laterMin += Math.min(type.min, max || type.min);
                     Object.entries(type.needs).forEach(
                         ([name, n]) => (post.laterNeeds[name] = (post.laterNeeds[name] ?? 0) + n)
                     );
                     return;
                 }
-                if (!type.known) post.incomplete = true;
                 if (short) post.underAssigned++;
-                post.min += Math.min(type.min, max || type.min);
-                post.max += max;
                 Object.entries(type.needs).forEach(
                     ([name, n]) => (post.needs[name] = (post.needs[name] ?? 0) + n)
                 );
@@ -587,7 +594,13 @@
             const activeShort = post.trainingShort.some(t => t.have < t.active);
             post.ready =
                 post.hasLater && !!post.learned && !post.trainingShort.length &&
-                !post.laterUnknown && !post.incomplete && post.staff >= post.min + post.laterMin;
+                !post.incomplete && post.staff >= post.min;
+            // Werving: 2 = niet actief bij te weinig personeel, 1 = niet actief en niet alles is vol te bezetten.
+            const lack = post.staff < post.min ? 2 : post.staff < post.max ? 1 : 0;
+            post.hiringShort = post.hiring.active === false ? lack : 0;
+            // Automatisch werven werkt naar het personeelsdoel toe. Een te laag doel lost het tekort dus niet op.
+            post.targetLow = post.hiring.auto && lack === 2 && post.target < post.min;
+            post.hiringSort = post.hiringShort * 10 + (post.targetLow ? 5 : 0) + (post.hiring.active ? 1 : 0);
             post.level =
                 post.staff < post.min || activeShort
                     ? 2
@@ -1394,13 +1407,14 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
 
     const TABS = [['posts', 'Posten en personeel'], ['trainings', 'Opleidingen'], ['presets', 'Inzetvoorstellen'], ['cover', 'Dekking']];
     const savedTab = load('view').tab;
-    const state = { tab: TABS.some(([id]) => id === savedTab) ? savedTab : 'posts', list: 'add', season: '', presetText: '', showIgnored: false, region: '', unit: '', coverView: 'map', showFree: false, allSteps: false, text: '', dispatch: '', type: '', shortOnly: false, waitOnly: false, staleOnly: false, sort: 'level', dir: -1, open: new Set() };
+    const state = { tab: TABS.some(([id]) => id === savedTab) ? savedTab : 'posts', list: 'add', season: '', presetText: '', showIgnored: false, region: '', unit: '', coverView: 'map', showFree: false, allSteps: false, text: '', dispatch: '', type: '', shortOnly: false, waitOnly: false, hiringOnly: false, staleOnly: false, sort: 'level', dir: -1, open: new Set() };
     const button = el('button', { id: 'mko-btn', type: 'button', onclick: () => toggle(true) }, 'Overzicht');
     const status = el('span', { className: 'mko-muted' });
     const search = el('input', { type: 'search', placeholder: 'Zoek post of voertuig', oninput: e => { state.text = e.target.value.toLowerCase(); render(); } });
     const dispatchSelect = el('select', { onchange: e => { state.dispatch = e.target.value; render(); } });
     const typeSelect = el('select', { onchange: e => { state.type = e.target.value; render(); } });
     const shortBox = el('input', { type: 'checkbox', onchange: e => { state.shortOnly = e.target.checked; render(); } });
+    const hiringBox = el('input', { type: 'checkbox', onchange: e => { state.hiringOnly = e.target.checked; render(); } });
     const staleBox = el('input', { type: 'checkbox', onchange: e => { state.staleOnly = e.target.checked; render(); } });
     const daysInput = el('input', { type: 'number', min: 1, max: 90, value: staleDays(), onchange: e => {
         const days = Math.min(90, Math.max(1, Math.round(+e.target.value) || 3));
@@ -1465,6 +1479,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
     const postsBar = el('div', { className: 'mko-bar' }, search, dispatchSelect, typeSelect,
         el('label', {}, shortBox, ' Alleen posten met aandachtspunt'),
         el('label', {}, waitBox, ' Alleen voertuigen buiten dienst met opleidingseis'),
+        el('label', {}, hiringBox, ' Alleen te weinig personeel zonder werving'),
                     el('label', {}, staleBox, ' Alleen gewijzigde posten met oude gegevens'),
             el('label', {}, 'Waarschuw na ', daysInput, ' dagen'),
             nextButton, nextStatus);
@@ -1545,9 +1560,16 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
                 .map(v => el('option', { value: v, selected: v === current }, v))
         );
 
+    // De koppeling opent alleen de wervingspagina van het spel. Werving starten doe je daar zelf.
+    const hiringCell = p => el('div', {},
+        el('div', { className: ['', 'mko-warn', 'mko-bad'][p.hiringShort] },
+            p.hiringShort ? '⚠ ' : '', link(`/buildings/${p.id}/hire`, p.hiring.text)),
+        p.targetLow ? el('div', { className: 'mko-warn' },
+            p.target ? `⚠ Doel ${p.target} is lager dan nodig (${p.min})` : '⚠ Geen personeelsdoel ingesteld') : null);
+
     const trainingCell = p => {
         if (!Object.keys(p.needs).length && !p.hasLater && !p.learned)
-            return p.incomplete || p.laterUnknown
+            return p.incomplete
                 ? el('span', { className: 'mko-muted' }, 'Opleidingseis onbekend')
                 : el('span', { className: 'mko-muted' }, 'Geen opleiding nodig');
         const url = `/buildings/${p.id}/personals`;
@@ -1714,11 +1736,11 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         if (p.trainees.length)
             parts.push(el('p', {}, el('b', {}, 'In opleiding: '),
                 p.trainees.map(x => `${x.name} (${x.course || 'onbekende opleiding'}, ${endText(x)})`).join(', ')));
-        return el('tr', { className: 'mko-detail' }, el('td', { colSpan: 7 }, ...parts));
+        return el('tr', { className: 'mko-detail' }, el('td', { colSpan: 8 }, ...parts));
     };
 
     const COLUMNS = [
-        ['name', 'Post'], ['type', 'Type'], ['staff', 'Personeel'], ['max', 'Nodig (min / max)'],
+        ['name', 'Post'], ['type', 'Type'], ['staff', 'Personeel'], ['max', 'Nodig (min / max)'], ['hiringSort', 'Werving'],
         ['count', 'Voertuigen'], ['underAssigned', 'Niet vol toegewezen'], ['level', 'Opleidingen / aandacht'],
     ];
     const sortValue = (p, key) => (key === 'count' ? p.vehicles.length : p[key]);
@@ -2129,6 +2151,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
                 (!state.type || p.type === state.type) &&
                 (!state.shortOnly || p.level > 0 || p.stale) &&
                 (!state.waitOnly || p.hasLater) &&
+                (!state.hiringOnly || p.hiringShort === 2) &&
                 (!state.staleOnly || p.stale) &&
                 (!state.text || [p.name, ...p.vehicles.flatMap(v => [v.name, v.type, v.own ?? ''])]
                     .some(t => t.toLowerCase().includes(state.text))))
@@ -2168,6 +2191,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
                 el('td', { className: p.staff < p.min ? 'mko-bad' : p.staff < p.max ? 'mko-warn' : '' },
                     `${p.staff}${p.target ? ` (doel ${p.target})` : ''}`),
                 el('td', {}, `${p.min} / ${p.max}${p.incomplete ? ' + onbekend' : ''}`),
+                el('td', {}, hiringCell(p)),
                 el('td', {}, `${p.vehicles.length}${p.outOfService ? ` (${p.outOfService} buiten dienst)` : ''}`),
                 el('td', { className: p.underAssigned ? 'mko-warn' : '' }, String(p.underAssigned)),
                 el('td', {}, trainingCell(p)));
@@ -2178,7 +2202,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         body.replaceChildren(
             ...[staleNotice(staleCount), unknownBox(unknown),
                 el('p', { className: 'mko-muted' },
-                    `${shown.length} van ${posts.length} posten. Rood: te weinig personeel of opleidingen voor de minimale bezetting. Oranje: niet alles is vol te bezetten, voor voertuigen buiten dienst ontbreken opleidingen, of er is een onbekend type. Voertuigen buiten dienst (status 6) tellen niet mee bij personeel, maar wel in het tekort aan opleidingen.`),
+                    `${shown.length} van ${posts.length} posten. Rood: te weinig personeel of opleidingen voor de minimale bezetting. Oranje: niet alles is vol te bezetten, voor voertuigen buiten dienst ontbreken opleidingen, of er is een onbekend type. Voertuigen buiten dienst (status 6) tellen mee bij het benodigde personeel en in het tekort aan opleidingen. Bij Werving zie je een waarschuwing als er personeel nodig is en de werving niet aanstaat.`),
                 el('table', {}, el('thead', {}, head), el('tbody', {}, ...rows))].filter(Boolean));
         body.scrollTop = scroll;
     }
