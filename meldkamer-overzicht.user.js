@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.14.0
+// @version      0.15.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -109,7 +109,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.14.0', heads, columns: [], rows: [] };
+        const check = { version: '0.15.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -912,7 +912,9 @@
     };
     // POI's uit de meldingenlijst die bij een landschap horen. Andere POI's kunnen overal voorkomen.
     const POI_LAND = { Meer: 1, Rivier: 1, Sloot: 1, Jachthaven: 1, Pontsteiger: 1, Strand: 2, Strandopgang: 2, Duinen: 8, Bos: 8 };
-    // Deze eenheden zijn alleen nodig bij een POI van een vliegveld.
+    // Vliegvelden en vliegbases (OurAirports, publiek domein), zonder zweefvliegvelden.
+    const AIRFIELDS = [['Ameland', 53.454, 5.678], ['Schiphol', 52.309, 4.764], ['Budel', 51.255, 5.601], ['Maastricht Aachen', 50.911, 5.769], ['Deelen', 52.061, 5.873], ['Drachten', 53.118, 6.127], ['Eindhoven', 51.450, 5.375], ['Eelde', 53.119, 6.578], ['Gilze-Rijen', 51.567, 4.932], ['Hoogeveen', 52.731, 6.516], ['Hilversum', 52.192, 5.147], ['De Kooy', 52.923, 4.781], ['Lelystad', 52.453, 5.515], ['Leeuwarden', 53.229, 5.761], ['Midden-Zeeland', 51.512, 3.731], ['Oostwold', 53.209, 7.033], ['Rotterdam The Hague', 51.957, 4.437], ['Breda', 51.555, 4.553], ['Stadskanaal', 52.999, 7.023], ['Teuge', 52.243, 6.050], ['Twente', 52.276, 6.889], ['Texel', 53.115, 4.831], ['Volkel', 51.657, 5.708], ['Woensdrecht', 51.449, 4.342]].map(([caption, lat, lon]) => ({ caption, lat, lon }));
+    // Deze eenheden zijn alleen nodig bij een vliegveld.
     const AIRPORT = new Set(['arff', 'elw_airport']);
     // Zo ver mag een eenheid hooguit van een melding staan, ook als je een ruimere norm invult.
     const MAX_KM = 60;
@@ -1136,24 +1138,28 @@
 
     const landOf = unit => (LAND_OF[unit.key] ? LANDS[LAND_OF[unit.key]] : null);
     const placesOf = m => (m.place_array ?? []).filter(Boolean);
-    const usesTeamPois = () => load('coverage').teamPois !== false;
+    let airfields = null;
+    // Vliegvelden in de regio, plus je eigen vliegveld-POI's.
+    const airportsIn = region => {
+        airfields ??= AIRFIELDS.map(p => ({ ...p, region: regionOf(p) }));
+        return [...airfields.filter(p => p.region === region), ...region.pois.filter(p => p.caption.startsWith('Vliegveld'))];
+    };
     const pointsFor = (region, unit) => {
-        if (AIRPORT.has(unit.key) && pois) return region.pois.filter(p => p.caption.startsWith('Vliegveld'));
+        if (AIRPORT.has(unit.key)) return airportsIn(region);
         const land = landOf(unit);
         if (!land) return region.points;
         // Geen landschap van betekenis, maar wel een POI die erbij hoort: dan telt die plek.
         return region.lands & land[0] ? region.land[LAND_OF[unit.key]] : region.pois.filter(p => POI_LAND[p.caption] & land[0]);
     };
-    const lacksText = unit => (AIRPORT.has(unit.key) ? 'vliegveld-POI' : landOf(unit)?.[1] ?? '');
+    const lacksText = unit => (AIRPORT.has(unit.key) ? 'vliegveld' : landOf(unit)?.[1] ?? '');
     // Veel water of natuur in de regio: reken op meer meldingen tegelijk.
     const landFactor = (region, unit) => (landOf(unit) && pointsFor(region, unit).length >= region.points.length * 0.3 ? 2 : 1);
-    // Een melding met een POI komt alleen waar zo'n POI ligt. Van POI's van teamleden is de plek niet bekend,
-    // en waar je nog niets hebt kun je ze nog plaatsen: dan beslist het landschap.
-    const fitsPlace = (m, region, started) => {
+    // Eigen POI's zijn er maar beperkt. Daarom telt een melding met een POI overal mee waar het landschap past,
+    // ook zonder eigen POI: Dekking gaat over heel Nederland, en je eigen POI's komen er alleen bij.
+    const fitsPlace = (m, region) => {
         const places = placesOf(m);
         if (!places.length || m.additional?.allow_without_poi || region.pois.some(p => places.includes(p.caption))) return true;
-        if (pois && started && !usesTeamPois()) return false;
-        return places.some(p => !(p in POI_LAND) || region.lands & POI_LAND[p]);
+        return places.some(p => (p.startsWith('Vliegveld') ? airportsIn(region).length : !(p in POI_LAND) || region.lands & POI_LAND[p]));
     };
 
     const normOf = unit => {
@@ -1243,7 +1249,7 @@
         const regions = REGIONS.map(region => {
             const own = posts.filter(p => p.region === region);
             const spawners = own.filter(p => p.enabled);
-            const found = possible.filter(m => fitsPlace(m, region, spawners.length > 0) && (!spawners.length || spawners.some(p => spawnAt(m, p))));
+            const found = possible.filter(m => fitsPlace(m, region) && (!spawners.length || spawners.some(p => spawnAt(m, p))));
             const demand = demandFor(found);
             const units = ALL_UNITS.map(unit => {
                 const norm = normOf(unit);
@@ -1979,7 +1985,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
     const areaText = u => {
         const land = landOf(u.unit);
         if (!u.area.length) return `Geen ${lacksText(u.unit)} in deze regio`;
-        if (AIRPORT.has(u.unit.key) && pois) return `${Math.round(u.pct * u.area.length)} van ${u.area.length} vliegveld-POI's`;
+        if (AIRPORT.has(u.unit.key)) return `${Math.round(u.pct * u.area.length)} van ${u.area.length} vliegvelden en vliegveld-POI's`;
         return `${percent(u.pct)}${land ? ` van ${land[2]}` : ''}${u.far ? `, ${u.far < 0.01 ? 'minder dan 1%' : percent(u.far)} verder dan ${MAX_KM} km` : ''}${u.spots.length ? `, ${u.reached} van ${u.spots.length} POI's` : ''}`;
     };
     const levelCell = level => el('td', { className: `mko-nowrap ${LEVEL_TEXT[level][1]}` }, LEVEL_TEXT[level][0]);
@@ -2125,13 +2131,8 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
     };
 
     const coverPois = model => {
-        const team = el('input', { type: 'checkbox', checked: usesTeamPois(), onchange: e => {
-            const on = e.target.checked;
-            saveCoverage(x => (x.teamPois = on));
-        } });
-        const toggle = el('p', {}, el('label', {}, team, ' Ik gebruik ook de POI\'s van mijn team'));
-        const intro = el('p', { className: 'mko-muted' }, 'Je eigen POI\'s staan als ruitje op de kaart in Dekking, zodra je daar een eenheid kiest. Het spel geeft in deze lijst alleen de POI\'s die op je eigen POI-pagina staan. Van POI\'s van teamleden is de plek dus niet bekend: met het vinkje aan rekent het script ermee dat zo\'n melding ook elders kan komen, als het landschap past.');
-        if (!pois) return [el('p', { className: poiError ? 'mko-bad' : '' }, poiError || 'POI\'s ophalen...'), toggle];
+        const intro = el('p', { className: 'mko-muted' }, 'Dekking kijkt naar heel Nederland: het hele gebied, het landschap en de vliegvelden, ook waar je geen POI hebt. Je eigen POI\'s zijn een extra controle op plekken waar zeker meldingen kunnen komen. Ze staan als ruitje op de kaart in Dekking, zodra je daar een eenheid kiest.');
+        if (!pois) return [el('p', { className: poiError ? 'mko-bad' : '' }, poiError || 'POI\'s ophalen...')];
         const chosen = model.regions.find(r => r.region.name === state.region) ?? null;
         const mine = chosen ? chosen.region.pois : model.pois;
         const placed = new Set(mine.map(p => p.caption));
@@ -2157,7 +2158,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
                 .filter(([bit, , names]) => region.lands & bit && !region.pois.some(p => names.includes(p.caption)))
                 .map(([, land, names]) => el('li', {}, `${region.name} heeft ${land}, maar nog geen POI van het type ${names.slice(0, 3).join(', ')}.`)));
         return [
-            intro, toggle,
+            intro,
             poisTotal > pois.length ? el('p', { className: 'mko-warn' }, `Het spel gaf ${pois.length} van je ${poisTotal} POI's door; de rest telt nog niet mee.`) : '',
             el('h3', {}, `${chosen ? chosen.region.name : 'Heel Nederland'}: ${mine.length} eigen POI's`),
             rows.length ? table(['POI', 'Aantal', 'Meldingen', 'Te ver weg volgens je normen'], rows.map(r => {
@@ -2188,7 +2189,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             el('p', { className: 'mko-muted' }, 'Een regio is op orde als 90% van het gebied binnen de afstand ligt, minstens 90% van je eigen POI\'s die erom vragen ook, geen enkele plek verder dan 60 km van zo\'n eenheid ligt en je genoeg voertuigen hebt. Een afstand boven 60 km kun je niet invullen. De afstand is hemelsbreed, over de weg is het dus verder. Het aantal is wat 9 van de 10 meldingen in die regio vragen, keer het aantal zware meldingen dat je tegelijk wilt aankunnen. Bij bovenregionale eenheden tellen ook voertuigen buiten de regio mee. Eenheden voor water, kust en natuurbrand worden alleen beoordeeld waar dat landschap ligt. Beslaat het minstens 30% van de regio, dan rekent het script met twee keer zoveel meldingen tegelijk.'),
             el('p', {}, el('button', { type: 'button', onclick: () => saveCoverage(x => delete x.norms) }, 'Alle normen terug naar standaard')),
             table(['Eenheid', 'Groep', 'Waar nodig', 'Afstand (km)', 'Zware meldingen tegelijk', 'Meetellen'], ALL_UNITS.map(u => el('tr', {},
-                el('td', {}, u.name), el('td', {}, TIERS[u.tier]?.[0] ?? 'Gebouw'), el('td', {}, AIRPORT.has(u.key) ? 'vliegveld-POI\'s' : landOf(u)?.[2] ?? 'overal'), el('td', {}, field(u, 'km', 1)), el('td', {}, u.homes ? '' : field(u, 'times', 0.5)),
+                el('td', {}, u.name), el('td', {}, TIERS[u.tier]?.[0] ?? 'Gebouw'), el('td', {}, AIRPORT.has(u.key) ? 'vliegvelden' : landOf(u)?.[2] ?? 'overal'), el('td', {}, field(u, 'km', 1)), el('td', {}, u.homes ? '' : field(u, 'times', 0.5)),
                 el('td', {}, el('input', { type: 'checkbox', checked: !normOf(u).off, 'aria-label': `${u.name} meetellen`, onchange: e => {
                     const off = !e.target.checked;
                     saveCoverage(x => {

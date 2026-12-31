@@ -10,3 +10,4 @@ Daarna haalt Tampermonkey nieuwe versies zelf op.
 
 - Startlijst met voertuig- en gebouwtypen: [LSS-Manager V.4](https://github.com/LSS-Manager/LSSM-V.4), CC BY-NC-SA 4.0. Dit script valt onder [dezelfde licentie](https://creativecommons.org/licenses/by-nc-sa/4.0/deed.nl).
 - Regiogrenzen, gemeenten en bodemgebruik: CBS via PDOK, CC BY 4.0.
+- Vliegvelden: OurAirports, publiek domein.
