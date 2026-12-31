@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.15.0
+// @version      0.16.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -28,6 +28,8 @@
  *  - onthouden wie JIJ op een opleiding zet, en melden wanneer die klaar is;
  *  - per ingelezen post onthouden hoe voertuigen en personeel ervoor stonden, en waarschuwen als dat is
  *    veranderd terwijl de personeelslijst al dagen niet is ingelezen;
+ *  - op het scherm van een opleiding per gebouw tonen hoeveel opgeleide mensen er tekort zijn. Daarvoor wordt
+ *    bij het openen van dat scherm één keer /api/vehicles opgevraagd, als de gegevens ouder zijn dan 5 minuten;
  *  - na jouw klik op Invullen of Aanvullen één formulier voor een inzetvoorstel openen en de velden
  *    alvast invullen. Opslaan doe je altijd zelf.
  * Wat dit script NIET doet: alarmeren, aannemen, opleiden, toewijzen, kopen, inzetvoorstellen opslaan, of uit zichzelf
@@ -109,7 +111,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.15.0', heads, columns: [], rows: [] };
+        const check = { version: '0.16.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -293,6 +295,172 @@
     };
     if (/^\/aaos\/(new|\d+\/edit)\/?$/.test(path)) fillPresetForm();
 
+    const getList = async url => {
+        const res = await fetch(url, { headers: { Accept: 'application/json' } });
+        if (!res.ok) throw new Error(`${url} gaf fout ${res.status}`);
+        const data = await res.json();
+        if (!Array.isArray(data)) throw new Error(`${url} gaf onverwachte gegevens`);
+        return data;
+    };
+
+    // ---------- Tekorten op het scherm van een opleiding ----------
+
+    // Per post en opleiding: [nodig voor voertuigen in dienst, nodig voor alle voertuigen].
+    const saveNeeds = (list, at) => {
+        const posts = {};
+        list.forEach(v => Object.entries(BASE.v[v.vehicle_type]?.[3] ?? {}).forEach(([name, n]) => {
+            if (!n) return;
+            const need = ((posts[v.building_id] ??= {})[name] ??= [0, 0]);
+            need[1] += n;
+            if (v.fms_real !== STATUS_UIT_DIENST) need[0] += n;
+        }));
+        save('needs', { at, posts });
+    };
+
+    const showShortages = form => {
+        const known = new Map(Object.values(BASE.v).flatMap(v => Object.keys(v[3] ?? {})).map(n => [n.toLowerCase(), n]));
+        let failed = '';
+        let onlyShort = !!load('settings').onlyShort;
+
+        // Geeft null als er nog niets gekozen is.
+        const chosenCourse = () => {
+            const strip = text => clean(text).replace(/\s*\([^)]*\)$/, '');
+            const select = form.querySelector('#education_select');
+            const courses = load('courses');
+            if (select) {
+                // Op een lopende teamopleiding staat alleen de code. Onthoud daarom welke naam erbij hoort.
+                const names = Object.fromEntries([...select.options].filter(o => o.value).map(o => [o.value.split(':')[0], strip(o.textContent)]));
+                if (Object.entries(names).some(([k, n]) => courses[k] !== n)) save('courses', { ...courses, ...names });
+                return select.value ? strip(select.selectedOptions[0]?.textContent) : null;
+            }
+            const radio = form.querySelector('input[name="education"]:checked');
+            if (radio) return strip(radio.closest('label')?.textContent ?? radio.parentElement.textContent);
+            return (typeof globalEducationKey === 'undefined' ? null : courses[globalEducationKey]) ?? null;
+        };
+
+        // Het spel zet zelf "6 opgeleide personen" bij een gebouw. Dat is actueler dan de ingelezen lijst.
+        const badge = (heading, pattern) => {
+            for (const node of heading.querySelectorAll('*')) {
+                if (node.closest('.mko-need')) continue;
+                const match = clean(node.textContent).match(pattern);
+                if (match) return +match[1];
+            }
+            return null;
+        };
+
+        const make = (tag, props, ...children) => {
+            const node = Object.assign(document.createElement(tag), props);
+            node.append(...children);
+            return node;
+        };
+        const style = make('style', {}, `.mko-hide{display:none!important}
+            .mko-need{margin-left:8px}
+            #mko-short{margin:10px 0;padding:10px 12px;border:1px solid;border-radius:6px}
+            #mko-short .mko-list{max-height:180px;overflow:auto;margin-top:6px}
+            #mko-short button{margin:0 4px 4px 0}
+            #mko-short label{display:block;font-weight:normal;margin:6px 0 0}`);
+        document.head.append(style);
+        const box = make('div', { id: 'mko-short' });
+        let shown = '';
+
+        const update = () => {
+            const headings = [...form.querySelectorAll('.personal-select-heading[building_id]')];
+            if (!headings.length) return;
+            const list = headings[0].closest('.panel')?.parentElement ?? headings[0].parentElement;
+            if (box.nextElementSibling !== list) list.before(box);
+
+            const chosen = chosenCourse();
+            const name = chosen && known.get((BASE.o[chosen] ?? chosen).toLowerCase());
+            const needs = load('needs');
+            const trainings = load('trainings');
+            const now = Date.now();
+            const people = Object.values(load('people'))
+                .filter(x => name && (BASE.o[x.course] ?? x.course)?.toLowerCase() === name.toLowerCase());
+            const rows = headings.map(heading => {
+                const id = heading.getAttribute('building_id');
+                return { heading, id, need: (name && needs.posts?.[id]?.[name]) || null, trained: badge(heading, /^(\d+) opgeleide? perso/i) };
+            });
+            // Een gebouw zonder opgeleide mensen krijgt van het spel geen aantal.
+            const counted = rows.some(row => row.trained !== null);
+            const short = [];
+            rows.forEach(({ heading, id, need, trained }) => {
+                let label = '';
+                let kind = '';
+                let hide = false;
+                if (need) {
+                    const own = people.filter(x => String(x.post) === id);
+                    const read = trainings[id];
+                    const busy = Math.max(badge(heading, /^(\d+) (?:perso\S+ )?in opleiding/i) ?? 0, own.filter(x => !(x.end <= now)).length);
+                    const have = trained ?? (read
+                        ? (read.counts[name] ?? 0) + own.filter(x => x.end <= now && x.end > read.at).length
+                        : counted ? 0 : null);
+                    const amount = `${have} van ${need[1]}${busy ? `, ${busy} in opleiding` : ''}`;
+                    if (have === null) [label, kind] = [`Nodig: ${need[1]}, aantal opgeleid onbekend`, 'warning'];
+                    else if (have >= need[1]) [label, kind, hide] = [`Genoeg (${amount})`, 'success', true];
+                    else if (have + busy >= need[1]) [label, kind, hide] = [`Genoeg zodra opleiding klaar is (${amount})`, 'info', true];
+                    else {
+                        const lack = need[1] - have - busy;
+                        [label, kind] = [`Nog ${lack} opleiden (${amount})`, have + busy < need[0] ? 'danger' : 'warning'];
+                        short.push({ heading, lack });
+                    }
+                } else hide = true;
+
+                let tag = heading.querySelector('.mko-need');
+                if (!label) tag?.remove();
+                else {
+                    if (!tag) (heading.querySelector('.personal-select-heading-building') ?? heading).append((tag = make('span', {})));
+                    const className = `mko-need label label-${kind}`;
+                    if (tag.className !== className) tag.className = className;
+                    if (tag.textContent !== label) tag.textContent = label;
+                }
+                (heading.closest('.panel') ?? heading).classList.toggle('mko-hide', !!(onlyShort && name && needs.posts && hide));
+            });
+
+            const titleOf = heading => {
+                const copy = (heading.querySelector('.personal-select-heading-building') ?? heading).cloneNode(true);
+                copy.querySelectorAll('.mko-need, .label, .pull-right, button').forEach(x => x.remove());
+                return clean(copy.textContent) || 'Gebouw';
+            };
+            const items = short.map(x => ({ ...x, title: titleOf(x.heading) })).sort((a, b) => b.lack - a.lack || a.title.localeCompare(b.title, 'nl', { numeric: true }));
+            const total = items.reduce((sum, x) => sum + x.lack, 0);
+            const text = !chosen ? 'Kies een opleiding om te zien welke gebouwen mensen tekortkomen.'
+                : !name ? `Het script kent geen voertuig dat ${chosen} nodig heeft.`
+                : !needs.posts ? (failed || 'Voertuigen worden opgehaald...')
+                : items.length ? `${items.length} ${items.length === 1 ? 'gebouw komt' : 'gebouwen komen'} samen ${total} opgeleide ${total === 1 ? 'persoon' : 'personen'} tekort voor ${name}:`
+                : `Geen gebouw in deze lijst met een bekend tekort voor ${name}.`;
+            const note = failed && needs.posts ? `${failed} Dit is de stand van ${new Date(needs.at).toLocaleString('nl-NL', { dateStyle: 'short', timeStyle: 'short' })}.` : '';
+            const state = JSON.stringify([text, note, onlyShort, items.map(x => [x.title, x.lack, x.heading.getAttribute('building_id')])]);
+            if (state === shown) return;
+            shown = state;
+            const toggle = make('input', { type: 'checkbox', checked: onlyShort, onchange: e => {
+                onlyShort = e.target.checked;
+                save('settings', { ...load('settings'), onlyShort });
+                update();
+            } });
+            box.replaceChildren(make('b', {}, text));
+            if (note) box.append(make('div', {}, note));
+            if (items.length)
+                box.append(make('div', { className: 'mko-list' }, ...items.map(x =>
+                    make('button', { type: 'button', className: 'btn btn-default btn-xs', title: 'Ga naar dit gebouw',
+                        onclick: () => x.heading.scrollIntoView({ block: 'center' }) }, `${x.title}: ${x.lack}`))));
+            if (name && needs.posts) box.append(make('label', {}, toggle, ' Toon alleen gebouwen met een tekort'));
+        };
+
+        form.addEventListener('change', update);
+        let timer;
+        new MutationObserver(() => {
+            clearTimeout(timer);
+            timer = setTimeout(update, 60);
+        }).observe(form, { childList: true, subtree: true, characterData: true });
+        update();
+        const started = Date.now();
+        if (!(started - load('needs').at < MAX_AGE))
+            getList('/api/vehicles').then(list => saveNeeds(list, started))
+                .catch(e => (failed = `Voertuigen ophalen mislukt (${e.message}).`)).then(update);
+    };
+    const educationForm = /^\/(buildings|schoolings)\/\d+\/?$/.test(path) && document.querySelector('form[action$="/education"]');
+    if (educationForm) showShortages(educationForm);
+
     // Slaat de speler een inzetvoorstel op, geef dat dan door aan het overzicht.
     if (/^\/aaos?(\/|_|$)/.test(path)) {
         const changed = () => save('presetsChanged', { at: Date.now() });
@@ -325,14 +493,6 @@
     let requestedAt = 0;
     let busy = false;
     let error = '';
-
-    const getList = async url => {
-        const res = await fetch(url, { headers: { Accept: 'application/json' } });
-        if (!res.ok) throw new Error(`${url} gaf fout ${res.status}`);
-        const data = await res.json();
-        if (!Array.isArray(data)) throw new Error(`${url} gaf onverwachte gegevens`);
-        return data;
-    };
 
     const getSchoolings = url =>
         fetch(url, { headers: { Accept: 'application/json' } })
@@ -404,6 +564,7 @@
             cover = null;
             fetchedAt = Date.now();
             requestedAt = started;
+            saveNeeds(vehicles, started);
             takeSnapshots();
             error = '';
         } catch (e) {
