@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.16.0
+// @version      0.16.1
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -111,7 +111,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.16.0', heads, columns: [], rows: [] };
+        const check = { version: '0.16.1', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -348,13 +348,19 @@
             return null;
         };
 
+        // null = het spel heeft het aantal nog niet geladen. Is niemand opgeleid, dan laat het spel de plek leeg.
+        const gameCount = heading => {
+            const place = heading.querySelector('.personal-select-heading-building');
+            return badge(heading, /^(\d+) opgeleide? perso/i) ?? (!place || /laden/i.test(place.textContent) ? null : 0);
+        };
+
         const make = (tag, props, ...children) => {
             const node = Object.assign(document.createElement(tag), props);
             node.append(...children);
             return node;
         };
         const style = make('style', {}, `.mko-hide{display:none!important}
-            .mko-need{margin-left:8px}
+            .mko-need{margin-right:4px}
             #mko-short{margin:10px 0;padding:10px 12px;border:1px solid;border-radius:6px}
             #mko-short .mko-list{max-height:180px;overflow:auto;margin-top:6px}
             #mko-short button{margin:0 4px 4px 0}
@@ -362,6 +368,19 @@
         document.head.append(style);
         const box = make('div', { id: 'mko-short' });
         let shown = '';
+
+        // Het spel haalt het aantal opgeleide mensen pas op als een gebouw in beeld komt, en kijkt daar alleen
+        // bij scrollen naar. Verschuift de lijst door ons filter, dan blijft er anders "Laden..." staan.
+        // Meld daarom één keer per wijziging van de lijst dat er is gescrold. Alleen wat in beeld staat, wordt geladen.
+        let layout = '';
+        let layoutTimer;
+        const listMoved = now => {
+            if (now === layout) return;
+            layout = now;
+            clearTimeout(layoutTimer);
+            layoutTimer = setTimeout(() => [window, document.querySelector('#iframe-inside-container')]
+                .forEach(x => x?.dispatchEvent(new Event('scroll'))), 400);
+        };
 
         const update = () => {
             const headings = [...form.querySelectorAll('.personal-select-heading[building_id]')];
@@ -378,11 +397,11 @@
                 .filter(x => name && (BASE.o[x.course] ?? x.course)?.toLowerCase() === name.toLowerCase());
             const rows = headings.map(heading => {
                 const id = heading.getAttribute('building_id');
-                return { heading, id, need: (name && needs.posts?.[id]?.[name]) || null, trained: badge(heading, /^(\d+) opgeleide? perso/i) };
+                return { heading, id, need: (name && needs.posts?.[id]?.[name]) || null, trained: gameCount(heading) };
             });
-            // Een gebouw zonder opgeleide mensen krijgt van het spel geen aantal.
-            const counted = rows.some(row => row.trained !== null);
             const short = [];
+            let loading = 0;
+            let hidden = '';
             rows.forEach(({ heading, id, need, trained }) => {
                 let label = '';
                 let kind = '';
@@ -393,9 +412,12 @@
                     const busy = Math.max(badge(heading, /^(\d+) (?:perso\S+ )?in opleiding/i) ?? 0, own.filter(x => !(x.end <= now)).length);
                     const have = trained ?? (read
                         ? (read.counts[name] ?? 0) + own.filter(x => x.end <= now && x.end > read.at).length
-                        : counted ? 0 : null);
+                        : null);
                     const amount = `${have} van ${need[1]}${busy ? `, ${busy} in opleiding` : ''}`;
-                    if (have === null) [label, kind] = [`Nodig: ${need[1]}, aantal opgeleid onbekend`, 'warning'];
+                    if (have === null) {
+                        loading++;
+                        [label, kind] = [`${need[1]} nodig, aantal opgeleid nog niet geladen`, 'default'];
+                    }
                     else if (have >= need[1]) [label, kind, hide] = [`Genoeg (${amount})`, 'success', true];
                     else if (have + busy >= need[1]) [label, kind, hide] = [`Genoeg zodra opleiding klaar is (${amount})`, 'info', true];
                     else {
@@ -408,17 +430,20 @@
                 let tag = heading.querySelector('.mko-need');
                 if (!label) tag?.remove();
                 else {
-                    if (!tag) (heading.querySelector('.personal-select-heading-building') ?? heading).append((tag = make('span', {})));
+                    if (!tag) (heading.querySelector('.pull-right') ?? heading).prepend((tag = make('span', {})));
                     const className = `mko-need label label-${kind}`;
                     if (tag.className !== className) tag.className = className;
                     if (tag.textContent !== label) tag.textContent = label;
                 }
-                (heading.closest('.panel') ?? heading).classList.toggle('mko-hide', !!(onlyShort && name && needs.posts && hide));
+                const away = !!(onlyShort && name && needs.posts && hide);
+                (heading.closest('.panel') ?? heading).classList.toggle('mko-hide', away);
+                if (away) hidden += `${id},`;
             });
+            listMoved(hidden && `${name}:${hidden}`);
 
             const titleOf = heading => {
-                const copy = (heading.querySelector('.personal-select-heading-building') ?? heading).cloneNode(true);
-                copy.querySelectorAll('.mko-need, .label, .pull-right, button').forEach(x => x.remove());
+                const copy = heading.cloneNode(true);
+                copy.querySelectorAll('.mko-need, .personal-select-heading-building, .label, .pull-right, button').forEach(x => x.remove());
                 return clean(copy.textContent) || 'Gebouw';
             };
             const items = short.map(x => ({ ...x, title: titleOf(x.heading) })).sort((a, b) => b.lack - a.lack || a.title.localeCompare(b.title, 'nl', { numeric: true }));
@@ -428,8 +453,9 @@
                 : !needs.posts ? (failed || 'Voertuigen worden opgehaald...')
                 : items.length ? `${items.length} ${items.length === 1 ? 'gebouw komt' : 'gebouwen komen'} samen ${total} opgeleide ${total === 1 ? 'persoon' : 'personen'} tekort voor ${name}:`
                 : `Geen gebouw in deze lijst met een bekend tekort voor ${name}.`;
+            const wait = loading && needs.posts ? `Van ${loading} ${loading === 1 ? 'gebouw' : 'gebouwen'} is het aantal nog niet geladen. Het spel laadt dit als het gebouw in beeld komt.` : '';
             const note = failed && needs.posts ? `${failed} Dit is de stand van ${new Date(needs.at).toLocaleString('nl-NL', { dateStyle: 'short', timeStyle: 'short' })}.` : '';
-            const state = JSON.stringify([text, note, onlyShort, items.map(x => [x.title, x.lack, x.heading.getAttribute('building_id')])]);
+            const state = JSON.stringify([text, wait, note, onlyShort, items.map(x => [x.title, x.lack, x.heading.getAttribute('building_id')])]);
             if (state === shown) return;
             shown = state;
             const toggle = make('input', { type: 'checkbox', checked: onlyShort, onchange: e => {
@@ -438,7 +464,7 @@
                 update();
             } });
             box.replaceChildren(make('b', {}, text));
-            if (note) box.append(make('div', {}, note));
+            [wait, note].forEach(x => x && box.append(make('div', {}, x)));
             if (items.length)
                 box.append(make('div', { className: 'mko-list' }, ...items.map(x =>
                     make('button', { type: 'button', className: 'btn btn-default btn-xs', title: 'Ga naar dit gebouw',
