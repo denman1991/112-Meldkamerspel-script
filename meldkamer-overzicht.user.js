@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.16.2
+// @version      0.17.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -111,7 +111,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.16.2', heads, columns: [], rows: [] };
+        const check = { version: '0.17.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -1119,7 +1119,7 @@
         [[0], 'Incidentbestrijding Gevaarlijke Stoffen', [134, 135, 136, 137, 138, 139, 140, 141, 142, 143]],
         [[0, 17], 'Incidentbestrijding spoor', [144, 145, 146, 148, 149, 150, 151, 152]], [[27], 'Haakarmbak parkeerplaats', [149]],
         [[0], 'Rietkapbrandbestrijding', [153, 154]], [[0], 'Veetakels', [155, 156]], [[0], 'Blusrobot', [157, 159]],
-        [[0, 17], 'Haakarmbak parkeerplaats', [27, 29, 32, 51, 61]], [[0, 17], 'Waterongevallenbestrijding', [33, 36, 49, 50]],
+        [[0, 17], 'Haakarmbak parkeerplaats', [27, 29, 32, 45, 51, 61]], [[0, 17], 'Waterongevallenbestrijding', [33, 36, 49, 50]],
         [[0, 17], 'Vliegtuigbrandbestrijding', [41, 42, 43, 44]], [[0, 17], 'Schuimblussing', [68, 69, 70]], [[0, 17], 'Signalisatie', [83]],
         [[0, 17], 'Natuurbrandbestrijding', [86, 87, 88, 89]], [[0, 17], 'Urban Search and Rescue', [92, 93, 94, 95, 96, 97]],
         [[0, 17], 'Specialisme Technische Hulpverlening', [90, 91]], [[0, 3, 13], 'Grootschalige Geneeskundige Bijstand', [100, 101]],
@@ -1127,7 +1127,7 @@
         [[5, 18], 'LE - Dienst Infrastructuur', [98, 99]], [[5, 18], 'Berger-K', [108]], [[5], 'Berger-G', [109]], [[5, 18], 'Team Explosieven Veiligheid', [119]],
         [[11], 'Drone Team Politie', [128]], [[11, 25], 'Mobiele Eenheid, Sectie', [39, 40]], [[11], 'Hondenbrigade', [47, 48]],
         [[11], 'Arrestatieteam', [53, 54, 55]], [[11], 'Arrestantenvervoer', [58]], [[11], 'Mobiele Eenheid, Aanhoudingseenheid', [64]],
-        [[11], 'Bereden Brigade', [73, 74, 75]], [[11], 'Waterwerper Uitbreiding', [84]], [[16], 'Boten', [78, 79]], [[21], 'SAR Helicopter Hangar', [80]],
+        [[11], 'Bereden Brigade', [73, 74, 75]], [[11], 'Waterwerper Uitbreiding', [84]], [[16], 'Boten', [78, 79]], [[21], 'SAR Helikopter Hangar', [80]],
         [[22], 'Berger-K', [106]], [[22], 'Berger-G', [107]], [[24], 'Berger-G', [105]],
         [[25], 'Explosieven Opruimingsdienst Defensie', [113, 114, 115, 116]], [[25], 'Defensie Duikgroep', [117, 118]],
     ];
@@ -1135,7 +1135,7 @@
     const PREREQ = {
         fire_stations: [0], police_stations: [5], rescue_stations: [3, 'Ambulance standplaats'], bereitschaftspolizei: [11], police_helicopter_stations: [9],
         water_rescue_2: [16], fire_boat_docks: [28], coastal_rescue_count: [19], fire_aviation_count: [23], military_police: [25],
-        coastal_rescue_small_count: ['Boten'], coastal_helicopter_count: ['SAR Helicopter Hangar', 'Extra SAR Helikopter Hangar'],
+        coastal_rescue_small_count: ['Boten'], coastal_helicopter_count: ['SAR Helikopter Hangar', 'Extra SAR Helikopter Hangar'],
         fire_support_count: ['Schuimblussing'], brush_extension: ['Natuurbrandbestrijding'], drone_police: ['Drone Team Politie'], drone_fire: ['Team Digitale Verkenning'],
         thatched_fire: ['Rietkapbrandbestrijding'], livestock_fire: ['Veetakels'], fire_extinguisher_robot: ['Blusrobot'],
         industrial_response_fire: ['Industriële Brandbestrijding'], hazard_response_fire: ['Incidentbestrijding Gevaarlijke Stoffen'],
@@ -1373,6 +1373,115 @@
     const extensionFor = (type, home) => EXTENSIONS.find(([homes, , types]) => homes.includes(home) && types.includes(type))?.[1] ?? null;
 
     let cover = null;
+    // ---------- Parkeerplaatsen ----------
+    // Elk gebouw heeft één plek, plus één per niveau. Een uitbreiding kan plekken geven die alleen voor bepaalde
+    // voertuigen zijn. De aantallen komen uit LSS-Manager V.4 en zijn voor de meeste typen in het spel nagekeken.
+    const MAX_LEVEL = { 0: 24, 3: 19, 5: 19, 6: 3, 9: 3, 11: 0, 13: 5, 16: 20, 17: 5, 18: 5, 19: 20, 21: 0, 22: 10, 23: 10, 24: 5, 25: 14, 27: 19, 28: 1 };
+    // Haakarmbakken tellen niet mee voor het maximum van het gebouw: ze staan op hun eigen plekken.
+    const BOXES = [27, 29, 32, 45, 51, 61, 69, 89, 91];
+    const times = (n, list) => Array.from({ length: n }, () => list);
+    // [gebouwtypen, uitbreiding, gereserveerde plekken, hoe vaak je die uitbreiding kunt bouwen].
+    const LOTS = [
+        [[0], 'Haakarmbak parkeerplaats', [BOXES], 10], [[17], 'Haakarmbak parkeerplaats', [BOXES], 2], [[27], 'Haakarmbak parkeerplaats', [[149]], 5],
+        [[0], 'Team Digitale Verkenning', [[129]]], [[0], 'Industriële Brandbestrijding', [[130, 131, 132, 133]]],
+        [[0], 'Incidentbestrijding Gevaarlijke Stoffen', times(4, [134, 135, 136, 137, 138, 139, 140, 141, 142, 143])],
+        [[0], 'Incidentbestrijding spoor', times(5, [144, 145, 146, 147, 148, 149, 150, 151, 152])],
+        [[0], 'Rietkapbrandbestrijding', [[153, 154]]], [[0], 'Veetakels', [[155, 156]]], [[0], 'Blusrobot', [[157, 159]]],
+        [[0, 17], 'Signalisatie', [[83]]], [[0, 17], 'Verzorgingseenheid', [[120]]], [[0, 17], 'Arbeidshygiëne', [[122]]],
+        [[0, 3, 13], 'Grootschalige Geneeskundige Bijstand', [[100], [101]]],
+        [[5, 18], 'Berger-K', [[108]]], [[5], 'Berger-G', [[109]]], [[5], 'Team Explosieven Veiligheid', [[119]]],
+        [[11], '2e OvD-P', [[35]]], [[11], 'Drone Team Politie', [[128]]], [[11, 25], 'Mobiele Eenheid, Sectie', [[39], [40], [40], [40]]], [[11], 'Mobiele Eenheid, 2e Sectie', times(3, [40])],
+        [[11], 'Hondenbrigade', [[47], [47], [48], [48]]], [[11], 'Arrestatieteam', [[53], [54], [54], [54], [54], [55]]], [[11], 'Arrestantenvervoer', [[58], [58]]],
+        [[11], 'Mobiele Eenheid, Aanhoudingseenheid', [[64]]], [[11], 'Bereden Brigade', [[75], [75], [75], [73, 74], [73, 74], [73, 74]]], [[11], 'Waterwerper Uitbreiding', [[84], [84]]],
+        [[21], 'SAR Helikopter Hangar', [[80]]], [[21], 'Extra SAR Helikopter Hangar', [[80]], 2],
+        [[22], 'Berger-K', [[106]]], [[22], 'Berger-G', [[107]]], [[24], 'Berger-G', [[105]]], [[25], 'Defensie Duikgroep', times(2, [117, 118])],
+    ];
+    // Tien algemene plekken erbij; één per tien gebouwen van die soort.
+    const BIG = { 0: 'Grote brandweerkazerne', 3: 'Grote ambulancepost', 5: 'Groot politiebureau' };
+    // Uitbreiding die pas kan na een andere uitbreiding, per gebouwtype.
+    const AFTER = { 0: { 'Grootschalige Geneeskundige Bijstand': 'Ambulance standplaats' }, 5: { 'Berger-G': 'Berger-K' }, 11: { 'Mobiele Eenheid, 2e Sectie': 'Mobiele Eenheid, Sectie' },
+        21: { 'Extra SAR Helikopter Hangar': 'SAR Helikopter Hangar' }, 22: { 'Berger-G': 'Berger-K' } };
+    // Een nieuw gebouw krijgt dit voertuig erbij, en dat staat dan op de eerste plek.
+    const START = { 0: [0, 1, 6, 7, 8, 9, 12, 14, 15, 17], 17: [0, 1, 6, 7, 8, 9, 12, 14, 15, 17], 3: [16], 13: [16], 5: [22], 18: [22], 11: [35] };
+    const lotsOf = (home, name) => LOTS.find(([homes, caption]) => caption === name && homes.includes(home));
+    const isBox = (type, home) => (home === 27 ? type === 149 : BOXES.includes(type));
+
+    // Vrije plekken in een gebouw: algemeen (free) en gereserveerd (slots). Alle voertuigen tellen mee, ook op status 6.
+    const roomOf = post => {
+        const names = post.built;
+        const room = { level: post.level, free: 1 + post.level - (post.home === 21 ? 1 : 0), slots: [], names: [...names] };
+        names.forEach(name => {
+            if (name === BIG[post.home]) room.free += 10;
+            room.slots.push(...(lotsOf(post.home, name)?.[2] ?? []));
+        });
+        post.stock.forEach((n, type) => {
+            for (let i = 0; i < n; i++) {
+                const slot = room.slots.findIndex(s => s.includes(type));
+                if (slot >= 0) room.slots.splice(slot, 1);
+                else if (!isBox(type, post.home)) room.free--;
+            }
+        });
+        return room;
+    };
+    // Wat is er nodig om dit voertuig hier te zetten? Geeft { type, needs, cost }, of null als het niet kan.
+    const RANK = { level: 1, on: 2, wait: 2, build: 3 };
+    const placeIn = (host, type, mayBuildBig) => {
+        const { home, room } = host;
+        if (room.start) return room.start.includes(type) ? { type, needs: [], cost: 0, start: true } : placeIn({ ...host, room: { ...room, start: null, free: 0 } }, type, mayBuildBig);
+        const needs = [];
+        const add = name => {
+            if (host.todo.has(name)) {
+                // Hoort al bij een eerdere stap voor dit gebouw: wel tonen, niet nog eens rekenen.
+                if (!needs.some(x => x.name === name)) needs.push({ ...host.todo.get(name), done: true });
+                return;
+            }
+            if (host.ext.has(name) || needs.some(x => x.name === name)) return;
+            if (AFTER[home]?.[name]) add(AFTER[home][name]);
+            needs.push({ kind: host.built.includes(name) ? 'on' : host.planned.has(name) ? 'wait' : 'build', name });
+        };
+        const needed = extensionFor(type, home);
+        if (needed) add(needed);
+        const fresh = () => needs.filter(x => !x.done && x.kind !== 'on' && x.kind !== 'level').flatMap(x => lotsOf(home, x.name)?.[2] ?? []);
+        const fits = s => s.includes(type);
+        if (!room.slots.some(fits) && !fresh().some(fits) && (isBox(type, home) || room.free < 1)) {
+            const lot = LOTS.find(([homes, name, slots, max = 1]) => homes.includes(home) && slots.some(fits)
+                && [...room.names, ...host.pending].filter(x => x === name).length < max);
+            if (!isBox(type, home) && room.level < (MAX_LEVEL[home] ?? 0)) needs.push({ kind: 'level', level: room.level + 1 });
+            else if (lot) {
+                if (AFTER[home]?.[lot[1]]) add(AFTER[home][lot[1]]);
+                needs.push({ kind: 'build', name: lot[1] });
+            } else if (!isBox(type, home) && BIG[home] && mayBuildBig() && ![...room.names, ...host.pending].includes(BIG[home])) needs.push({ kind: 'build', name: BIG[home] });
+            else return null;
+        }
+        return { type, needs, cost: needs.reduce((sum, x) => sum + (x.done ? 0 : RANK[x.kind]), 0) };
+    };
+    // Reken de plek als bezet, zodat een volgende suggestie die niet nog eens gebruikt.
+    const takePlace = (host, { type, needs, start }) => {
+        const { room } = host;
+        if (room.start) {
+            room.start = null;
+            room.free = 0;
+            if (start) return;
+        }
+        needs.filter(x => !x.done).forEach(x => {
+            if (x.kind === 'level') {
+                room.level = x.level;
+                room.free++;
+                return;
+            }
+            host.ext.add(x.name);
+            host.todo.set(x.name, x);
+            if (x.kind === 'on') return;
+            room.names.push(x.name);
+            if (x.kind === 'wait') host.pending.splice(host.pending.indexOf(x.name), 1);
+            if (x.name === BIG[host.home]) room.free += 10;
+            room.slots.push(...(lotsOf(host.home, x.name)?.[2] ?? []));
+        });
+        const slot = room.slots.findIndex(s => s.includes(type));
+        if (slot >= 0) room.slots.splice(slot, 1);
+        else room.free--;
+    };
+
     const coverModel = () => {
         if (cover) return cover;
         makeGrid();
@@ -1384,6 +1493,9 @@
             dispatchName: names.get(b.leitstelle_building_id) ?? 'Geen meldkamer',
             ext: new Set((b.extensions ?? []).filter(e => e.available !== false && e.enabled !== false).map(e => e.caption)),
             planned: new Set((b.extensions ?? []).map(e => e.caption)),
+            level: b.level ?? 0, stock: new Map(),
+            built: (b.extensions ?? []).filter(e => e.available !== false).map(e => e.caption),
+            pending: (b.extensions ?? []).filter(e => e.available === false).map(e => e.caption),
             spawns: Array.isArray(b.generates_mission_categories) ? b.generates_mission_categories : null,
             types: new Map(), waiting: new Map(),
         })).filter(p => isFinite(p.lat) && isFinite(p.lon));
@@ -1392,6 +1504,7 @@
         vehicles.forEach(v => {
             const post = byId.get(v.building_id);
             if (!post) return;
+            post.stock.set(v.vehicle_type, (post.stock.get(v.vehicle_type) ?? 0) + 1);
             // Status 6 of een uitgeschakeld gebouw: het voertuig geeft nu geen dekking.
             const list = v.fms_real === STATUS_UIT_DIENST || !post.enabled ? post.waiting : post.types;
             list.set(v.vehicle_type, (list.get(v.vehicle_type) ?? 0) + 1);
@@ -1473,9 +1586,11 @@
     const advise = data => {
         if (data.advice) return data.advice;
         const { region } = data;
-        const { unitAt, owned } = coverModel();
+        const { posts, unitAt, owned } = coverModel();
         const homesOf = type => HOME[type] ?? [0, 17];
-        const hosts = data.posts.filter(p => p.enabled).map(p => ({ ...p, isNew: false }));
+        const hosts = data.posts.filter(p => p.enabled).map(p => ({ ...p, isNew: false, ext: new Set(p.ext), pending: [...p.pending], todo: new Map(), room: roomOf(p) }));
+        const sizeOf = home => posts.filter(p => p.home === home || p.home === SMALL[home]).length;
+        const bigLeft = home => Math.floor(sizeOf(home) / 10) - posts.filter(p => p.planned.has(BIG[home])).length - hosts.filter(h => h.todo.has(BIG[home])).length;
         const steps = new Map();
         const extras = [];
         const step = (host, score) => {
@@ -1488,7 +1603,8 @@
         const typeLabel = t => load('vehicleTypes')[t]?.name ?? BASE.v[t]?.[0] ?? `type ${t}`;
         const newHost = (home, point) => {
             const town = townNear(point);
-            const host = { isNew: true, home, name: town.name, lat: point.lat, lon: point.lon, ext: new Set(), planned: new Set() };
+            const host = { isNew: true, home, name: town.name, lat: point.lat, lon: point.lon, ext: new Set(), planned: new Set(), built: [], pending: [], stock: new Map(), types: new Map(), todo: new Map(), level: 0 };
+            host.room = { ...roomOf(host), start: START[home] ?? null };
             hosts.push(host);
             return host;
         };
@@ -1498,12 +1614,10 @@
             // Voorkeur voor het type dat je zelf al het meest gebruikt.
             const types = [...unit.types].sort((a, b) => (owned.get(b) ?? 0) - (owned.get(a) ?? 0));
             const place = host => {
-                if (unit.homes) return host.isNew && unit.homes.includes(host.home) ? { rank: 0, type: null, ext: null } : null;
-                const options = types.filter(t => homesOf(t).includes(host.home)).map(type => {
-                    const ext = extensionFor(type, host.home);
-                    return { type, ext: ext && !host.ext.has(ext) ? ext : null };
-                });
-                return options.find(o => !o.ext) ?? options[0] ?? null;
+                if (unit.homes) return host.isNew && unit.homes.includes(host.home) ? { type: null, needs: [], cost: 0 } : null;
+                // Het type dat hier met de minste aanpassingen kan staan; bij gelijke stand je eigen voorkeur.
+                return types.filter(t => homesOf(t).includes(host.home)).map(type => placeIn(host, type, () => bigLeft(host.home) > 0))
+                    .filter(Boolean).sort((a, b) => a.cost - b.cost)[0] ?? null;
             };
             const at = unitAt.get(unit.key).filter(x => x.n).map(x => x.post);
             // Zowel het gebied als je eigen POI's moeten binnen bereik komen.
@@ -1520,7 +1634,7 @@
                     hosts.forEach(host => {
                         const option = place(host);
                         if (!option) return;
-                        const kind = option.ext ? 'extend' : 'buy';
+                        const kind = option.cost ? 'extend' : 'buy';
                         const n = gain(host);
                         if (n > (best[kind]?.n ?? 0)) best[kind] = { n, host, option };
                     });
@@ -1542,7 +1656,8 @@
                     const gained = (before - open.length) / size;
                     const target = step(host, importance * gained);
                     if (option.type !== null) {
-                        target.items.push({ unit: unit.name, label: typeLabel(option.type), n: 1, ext: option.ext, busy: option.ext && host.planned.has(option.ext), gained });
+                        target.items.push({ unit: unit.name, label: typeLabel(option.type), n: 1, needs: option.needs, gained });
+                        takePlace(host, option);
                         extra--;
                     } else target.items.push({ unit: unit.name, gained });
                 }
@@ -1551,10 +1666,24 @@
             fill(MAX_KM, 0, 0, 6);
             if (extra > 0) {
                 // Dekking is er of komt er met de stappen hierboven, maar het aantal is nog te laag.
+                // Verdeel de rest over gebouwen met plek: eerst zonder aanpassing, dan waar er nog het minst staan.
                 const count = p => unit.types.reduce((sum, t) => sum + (p.types.get(t) ?? 0), 0);
-                const fits = hosts.filter(h => !h.isNew).map(h => ({ h, option: place(h) })).filter(x => x.option && !x.option.ext)
-                    .sort((a, b) => count(a.h) - count(b.h) || a.h.name.localeCompare(b.h.name, 'nl')).slice(0, 3);
-                extras.push({ unit: unit.name, label: typeLabel(fits[0]?.option.type ?? types[0]), n: extra, have: u.have, need: u.need, waiting: u.waiting, posts: fits.map(x => x.h), score: importance });
+                const groups = new Map();
+                let left = extra;
+                for (; left > 0 && left > extra - 60; left--) {
+                    const best = hosts.map(h => ({ h, option: place(h) })).filter(x => x.option && x.option.type !== null)
+                        .sort((a, b) => a.option.cost - b.option.cost || a.h.isNew - b.h.isNew || count(a.h) - count(b.h) || a.h.name.localeCompare(b.h.name, 'nl'))[0];
+                    if (!best) break;
+                    const { h, option } = best;
+                    const key = `${hosts.indexOf(h)}:${option.type}`;
+                    if (!groups.has(key)) groups.set(key, { host: h, label: typeLabel(option.type), n: 0, needs: [] });
+                    const group = groups.get(key);
+                    group.n++;
+                    group.needs.push(...option.needs);
+                    h.types = new Map(h.types).set(option.type, (h.types.get(option.type) ?? 0) + 1);
+                    takePlace(h, option);
+                }
+                extras.push({ unit: unit.name, label: [...groups.values()][0]?.label ?? typeLabel(types[0]), n: extra, have: u.have, need: u.need, waiting: u.waiting, groups: [...groups.values()], left, home: `${BASE.b[homesOf(types[0])[0]]}${extensionFor(types[0], homesOf(types[0])[0]) ? ` met uitbreiding ${extensionFor(types[0], homesOf(types[0])[0])}` : ''}`, score: importance });
             }
         });
         data.advice = { steps: [...steps.values()].sort((a, b) => b.score - a.score), extras: extras.sort((a, b) => b.score - a.score) };
@@ -2177,14 +2306,36 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
     };
     const levelCell = level => el('td', { className: `mko-nowrap ${LEVEL_TEXT[level][1]}` }, LEVEL_TEXT[level][0]);
 
+    // Wat er eerst aan een gebouw moet gebeuren, zonder dubbele regels.
+    const firstText = needs => {
+        const level = Math.max(0, ...needs.filter(x => x.kind === 'level').map(x => x.level));
+        const counts = new Map();
+        needs.filter(x => x.name).forEach(x => {
+            const q = counts.get(x.name) ?? { kind: x.kind, n: 0 };
+            counts.set(x.name, { kind: q.kind, n: q.n + (x.done ? 0 : 1) });
+        });
+        return [level ? `bouw uit naar niveau ${level}` : '', ...[...counts].map(([name, { kind, n }]) =>
+            kind === 'on' ? `zet uitbreiding ${name} aan` : kind === 'wait' ? `wacht tot uitbreiding ${name} klaar is` : `bouw ${n > 1 ? `${n}x ` : ''}uitbreiding ${name}`)].filter(Boolean).join(', ');
+    };
+    const hostName = host => (host.isNew ? el('b', {}, `Nieuw: ${BASE.b[host.home]} in de omgeving van ${host.name}`) : link(`/buildings/${host.id}`, host.name));
     const stepRow = s => {
-        const { host } = s;
         const gains = i => (i.gained ? `, dekt ${percent(i.gained)} extra` : '');
-        const what = i => !i.label ? `geeft dekking als ${i.unit.toLowerCase()}${gains(i)}`
-            : `${i.ext ? (i.busy ? `zet uitbreiding ${i.ext} aan of wacht tot die klaar is, daarna ` : `bouw uitbreiding ${i.ext}, daarna `) : ''}${i.n}x ${i.label} voor ${i.unit}${gains(i)}`;
-        return el('li', {},
-            host.isNew ? el('b', {}, `Nieuw: ${BASE.b[host.home]} in de omgeving van ${host.name}`) : link(`/buildings/${host.id}`, host.name),
-            el('ul', {}, ...s.items.map(i => el('li', {}, what(i)))));
+        const what = i => (!i.label ? `geeft dekking als ${i.unit.toLowerCase()}${gains(i)}` : `${i.n}x ${i.label} voor ${i.unit}${gains(i)}`);
+        const first = firstText(s.items.flatMap(i => i.needs ?? []));
+        return el('li', {}, hostName(s.host),
+            el('ul', {}, first ? el('li', {}, el('b', {}, 'Eerst: '), first) : '', ...s.items.map(i => el('li', {}, what(i)))));
+    };
+    const extraRow = x => {
+        const line = g => {
+            const first = firstText(g.needs);
+            return el('li', {}, hostName(g.host), `: ${g.n}x ${g.label}${first ? `. Eerst: ${first}` : ', daar is plek'}`);
+        };
+        const shown = x.groups.slice(0, 4);
+        const rest = x.groups.slice(4).reduce((sum, g) => sum + g.n, 0);
+        return el('li', {}, `${x.unit}: nog ${x.n}x ${x.label} (nu ${x.have} van ${x.need}${x.waiting ? `, ${x.waiting} buiten dienst` : ''})`,
+            el('ul', {}, ...shown.map(line),
+                rest ? el('li', {}, `De overige ${rest} passen bij ${x.groups.length - 4} andere gebouwen in deze regio.`) : '',
+                x.left ? el('li', {}, `Voor ${x.left} is hier bij je gebouwen geen plek meer, ook niet na uitbouwen: bouw daarvoor een extra ${x.home}.`) : ''));
     };
 
     const coverOverview = model => {
@@ -2214,8 +2365,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
                 rows.length ? el('ol', {}, ...shown.map(stepRow)) : el('p', { className: 'mko-good' }, 'Voor het bereik is hier volgens je normen niets extra nodig.'),
                 rows.length > shown.length ? el('button', { type: 'button', onclick: () => { state.allSteps = true; render(); } }, `Toon alle ${rows.length} stappen`) : '',
                 extras.length ? foldable('extras', { className: 'mko-box' }, `Te weinig voertuigen in aantal: ${extras.length} eenheden`,
-                    el('ul', {}, ...extras.map(x => el('li', {}, `${x.unit}: nog ${x.n}x ${x.label} (nu ${x.have} van ${x.need}${x.waiting ? `, ${x.waiting} buiten dienst` : ''})`,
-                        ...(x.posts.length ? ['. Kan bij ', ...x.posts.flatMap((p, i) => [i ? ', ' : '', link(`/buildings/${p.id}`, p.name)])] : []))))) : '');
+                    el('ul', {}, ...extras.map(extraRow))) : '');
         }
         parts.push(el('div', { className: 'mko-cover' }, coverMap(model, chosen, unit), right));
         if (chosen) {
