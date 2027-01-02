@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.18.0
+// @version      0.19.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -111,7 +111,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.18.0', heads, columns: [], rows: [] };
+        const check = { version: '0.19.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -273,6 +273,14 @@
                 filled.push(`Categorie: ${plan.category}`);
             }
             else missed.push(`Categorie ${plan.category} bestaat nog niet, kies er zelf een`);
+        }
+        if (plan.column) {
+            const select = field('aao[column_number]');
+            if (select && [...select.options].some(o => o.value === String(plan.column))) {
+                if (select.value !== String(plan.column)) set(select, plan.column);
+                filled.push(`Kolom: ${plan.column}`);
+            }
+            else missed.push(`Kolom: ${plan.column} (veld niet gevonden)`);
         }
         if (plan.style) {
             const auto = form.querySelector('[name="aao[automatic_text_color]"][type=checkbox]');
@@ -1028,6 +1036,41 @@
     const categoryFor = m => (seasonal(m) ? SEASON
         : String(Math.floor(parseInt(m.id, 10) / 100) * 100).padStart(3, '0'));
 
+    // Het spel heeft zes kolommen per categorie; vanaf vijftien voorstellen past een kolom niet meer in beeld.
+    const PRESET_COLUMNS = [1, 2, 3, 4, 5, 6];
+    const COLUMN_MAX = 15;
+    const startDay = m => {
+        const start = new Date(m?.additional?.date_start);
+        return (start - Date.UTC(start.getUTCFullYear(), 0, 1)) / (24 * 60 * 60 * 1000);
+    };
+    // Kiest een kolom met ruimte. Seizoensmeldingen komen bij voorstellen uit dezelfde tijd van het jaar,
+    // de rest achter het voorgaande nummer. Geeft 0 als alle kolommen vol zijn.
+    const columnFor = (m, category, byId, self) => {
+        const inside = presets.filter(p => p.id !== self && p.column && clean(categories[p.aao_category_id]) === category);
+        const count = c => inside.filter(p => +p.column === c).length;
+        const free = PRESET_COLUMNS.filter(c => count(c) < COLUMN_MAX);
+        if (!free.length) return 0;
+        const number = x => parseInt(x.id, 10);
+        const known = inside.map(p => ({ column: +p.column, m: byId.get(presetNumber(p.caption, byId)) })).filter(x => x.m);
+        let near;
+        if (category === SEASON && seasonal(m)) {
+            const apart = x => {
+                const days = Math.abs(startDay(x.m) - startDay(m));
+                return Math.min(days, 365 - days);
+            };
+            const close = known.filter(x => seasonal(x.m)).map(x => ({ ...x, days: apart(x) }))
+                .sort((a, b) => a.days - b.days || Math.abs(number(a.m) - number(m)) - Math.abs(number(b.m) - number(m)));
+            near = close[0]?.column;
+            // Is die kolom vol, dan liever een andere kolom uit dezelfde weken of een lege kolom dan een ander seizoen.
+            if (near && !free.includes(near)) near = close.find(x => x.days <= 21 && free.includes(x.column))?.column ?? free.find(c => !count(c)) ?? near;
+        } else {
+            known.sort((a, b) => number(a.m) - number(b.m));
+            near = (known.filter(x => number(x.m) <= number(m)).pop() ?? known[0])?.column;
+        }
+        near ??= 1;
+        return free.find(c => c >= near) ?? free.at(-1);
+    };
+
     const openFilled = r => {
         const byId = new Map(missions.map(m => [String(m.id), m]));
         const plan = r.preset ? {
@@ -1040,6 +1083,13 @@
             category: categoryFor(r.mission),
             style: usualStyle(r.mission, byId),
         };
+        // Een bestaand voorstel houdt zijn kolom, tenzij het naar een andere categorie gaat of nog geen kolom heeft.
+        const current = r.preset && clean(categories[r.preset.aao_category_id]);
+        const target = plan.category ?? current;
+        if (target && Object.keys(categories).length && !(r.preset?.column && target === current)) {
+            plan.column = columnFor(r.mission, target, byId, r.preset?.id);
+            if (!plan.column) plan.notes = [...plan.notes, `alle ${PRESET_COLUMNS.length} kolommen van categorie ${target} hebben al ${COLUMN_MAX} voorstellen of meer, kies zelf een kolom`];
+        }
         save('fill', { ...plan, id: r.id, title: `${r.id} ${r.mission.name}`, at: Date.now() });
         // Steeds een nieuw tabblad, zodat een formulier dat je nog niet hebt opgeslagen blijft staan.
         window.open(`${r.preset ? `/aaos/${r.preset.id}/edit` : '/aaos/new'}?mko=${encodeURIComponent(r.id)}`, '_blank');
