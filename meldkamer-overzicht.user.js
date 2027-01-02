@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.20.0
+// @version      0.21.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -25,6 +25,7 @@
  *    gebouwen en voertuigen, in je browser uitrekenen waar je dekking tekortkomt. Ook je eigen POI's (/pois/pois_json)
  *    worden daarvoor opgehaald, hooguit eens per uur of als je op Vernieuwen klikt;
  *  - namen en opleidingen onthouden van pagina's die JIJ opent;
+ *  - per ingelezen post onthouden wie is opgeleid en aan welk voertuig die is gekoppeld, alleen in je eigen browser;
  *  - onthouden wie JIJ op een opleiding zet, en melden wanneer die klaar is;
  *  - per ingelezen post onthouden hoe voertuigen en personeel ervoor stonden, en waarschuwen als dat is
  *    veranderd terwijl de personeelslijst al dagen niet is ingelezen;
@@ -62,10 +63,14 @@
             return {};
         }
     };
+    // De opslag van de browser is beperkt (ongeveer 5 miljoen tekens) en wordt gedeeld met andere scripts.
+    let storageFull = false;
     const save = (key, value) => {
         try {
             localStorage.setItem(KEY + key, JSON.stringify(value));
+            storageFull = false;
         } catch (e) {
+            storageFull = true;
             console.warn('[Meldkamer Overzicht] opslaan mislukt', e);
         }
     };
@@ -102,7 +107,14 @@
         });
         save('people', people);
         save('trainings', trainings);
-        save('repairs', { status: true });
+        save('repairs', { ...load('repairs'), status: true });
+    }
+    // Versies tot en met 0.20.0 bewaarden per post controlegegevens. Die nemen veel ruimte in en zijn niet meer nodig.
+    if (!load('repairs').check) {
+        const trainings = load('trainings');
+        Object.values(trainings).forEach(t => delete t.check);
+        save('trainings', trainings);
+        save('repairs', { ...load('repairs'), check: true });
     }
 
     const learnTrainings = (buildingId, page = document) => {
@@ -110,12 +122,12 @@
         if (!table) return false;
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
-        // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.20.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
         const statuses = {};
+        const courses = [];
+        const trained = [];
         let staff = 0;
         let trainees = 0;
         const before = Object.fromEntries(
@@ -136,15 +148,10 @@
             const old = before[key];
             const found = findCourse(row.children[statusColumn]);
             if (found.text) statuses[found.text] = (statuses[found.text] ?? 0) + 1;
-            if (check.rows.length < 20) {
-                const shape = [...row.children].map((cell, i) =>
-                    i === 1 ? '(naam)' : cell.outerHTML.replaceAll(name, '(naam)').replace(/\s+/g, ' ')
-                        .replace(/(authenticity_token[^>]*value=)"[^"]*"/g, '$1""').slice(0, 300));
-                const kind = `${found.text}|${row.children.length}|${clean(row.children[2].textContent)}|${!!clean(row.children[3].textContent)}`;
-                if (!check.columns.includes(kind)) {
-                    check.columns.push(kind);
-                    check.rows.push(shape);
-                }
+            // [personeelsnummer, naam, opleidingen als volgnummer in courses, gekoppeld voertuig]
+            if (own.size) {
+                const numbers = [...own].map(n => (courses.includes(n) ? courses.indexOf(n) : courses.push(n) - 1));
+                trained.push([key, name, numbers, clean(row.children[3].textContent)]);
             }
             const course = found.course === '' ? (old?.course ?? '') : found.course;
             if (course !== null) {
@@ -162,7 +169,7 @@
         });
         save('people', people);
         const all = load('trainings');
-        all[buildingId] = { at: now, staff, counts, statuses: trainees ? {} : statuses, check: trainees ? null : check };
+        all[buildingId] = { at: now, staff, counts, statuses: trainees ? {} : statuses, courses, trained };
         save('trainings', all);
         return true;
     };
@@ -675,6 +682,66 @@
         return { active: false, text: 'Niet actief' };
     };
 
+    // Hoeveel plekken zijn te vullen als iedereen maar op één voertuig kan zitten?
+    const fillSeats = (people, need) => {
+        const seats = Object.fromEntries(Object.keys(need).map(name => [name, []]));
+        const place = (person, seen) => person.some(name => {
+            if (seen.has(name)) return false;
+            seen.add(name);
+            if (seats[name].length < need[name]) return seats[name].push(person);
+            // Vol: kan iemand die er al zit naar een plek voor een andere opleiding?
+            const i = seats[name].findIndex(other => other.length > 1 && place(other, seen));
+            if (i >= 0) seats[name][i] = person;
+            return i >= 0;
+        });
+        people.forEach(person => place(person, new Set()));
+        return Object.values(seats).reduce((sum, x) => sum + x.length, 0);
+    };
+
+    // Wie is opgeleid en heeft geen voertuig? En kunnen alle plekken vol zonder iemand dubbel te tellen?
+    const judgePeople = (post, now) => {
+        Object.assign(post, { idle: [], misplaced: [], freeSeats: {}, doubleShort: 0, doubleCourses: [] });
+        post.vehicles.forEach(v => Object.keys(v.needs).forEach(name => {
+            const free = Math.max(0, (v.max ?? 0) - v.assigned);
+            if (free) post.freeSeats[name] = (post.freeSeats[name] ?? 0) + free;
+        }));
+        const { learned } = post;
+        if (!learned?.trained) return;
+        const people = new Map(learned.trained.map(([key, name, numbers, bound]) => [key, { name, bound, courses: numbers.map(i => learned.courses[i]) }]));
+        // Wie na het inlezen klaar kwam, heeft er een opleiding bij.
+        post.people.filter(x => x.end <= now && x.end > learned.at && x.course).forEach(x => {
+            const course = BASE.o[x.course] ?? x.course;
+            const person = people.get(x.key) ?? { name: x.name, bound: x.bound ?? '', courses: [] };
+            if (!person.courses.includes(course)) person.courses.push(course);
+            people.set(x.key, person);
+        });
+
+        const busy = new Set(post.trainees.map(x => x.key));
+        people.forEach((person, key) => {
+            if (busy.has(key)) return;
+            if (!person.bound) return post.idle.push(person);
+            // Het spel noemt alleen de naam van het voertuig. Hebben er meer dezelfde naam, dan moet het voor allemaal gelden.
+            const on = post.vehicles.filter(v => v.name === person.bound);
+            if (on.length && !on.some(v => person.courses.some(c => c in v.needs)) && person.courses.some(c => post.freeSeats[c]))
+                post.misplaced.push(person);
+        });
+
+        const need = {};
+        [post.needs, post.laterNeeds].forEach(list => Object.entries(list).forEach(([name, n]) => n && (need[name] = (need[name] ?? 0) + n)));
+        const sets = [...people.values()].map(x => x.courses.filter(c => need[c])).filter(x => x.length);
+        const double = sets.filter(x => x.length > 1);
+        if (!double.length) return;
+        const have = name => sets.filter(x => x.includes(name)).length;
+        const possible = Object.entries(need).reduce((sum, [name, n]) => sum + Math.min(n, have(name)), 0);
+        post.doubleShort = possible - fillSeats(sets, need);
+        if (post.doubleShort) post.doubleCourses = [...new Set(double.flat())];
+    };
+    const perCourse = (list, keep = () => true) => {
+        const counts = {};
+        list.forEach(x => x.courses.filter(keep).forEach(c => (counts[c] = (counts[c] ?? 0) + 1)));
+        return Object.entries(counts).sort((a, b) => b[1] - a[1]);
+    };
+
     const calculate = () => {
         const snapshots = load('snapshots');
         const staleAfter = staleDays() * DAY;
@@ -682,7 +749,7 @@
         const learnedBuildings = load('buildingTypes');
         const trainings = load('trainings');
         const unknown = new Map();
-        const people = Object.values(load('people'));
+        const people = Object.entries(load('people')).map(([key, x]) => ({ ...x, key }));
         const now = Date.now();
 
         const vehicleType = v => {
@@ -805,10 +872,11 @@
                       })
                       .filter(t => t.have < t.need)
                 : [];
+            judgePeople(post, now);
             const activeShort = post.trainingShort.some(t => t.have < t.active);
             post.ready =
                 post.hasLater && !!post.learned && !post.trainingShort.length &&
-                !post.incomplete && post.staff >= post.crew;
+                !post.doubleShort && !post.incomplete && post.staff >= post.crew;
             // Werving: 2 = niet actief bij te weinig personeel, 1 = niet actief en niet alles is vol te bezetten.
             const lack = post.staff < post.min ? 2 : post.staff < post.max ? 1 : 0;
             post.hiringShort = post.hiring.active === false ? lack : 0;
@@ -818,7 +886,7 @@
             post.level =
                 post.staff < post.min || activeShort
                     ? 2
-                    : post.staff < post.max || post.incomplete || !post.typeKnown || post.trainingShort.length
+                    : post.staff < post.max || post.incomplete || !post.typeKnown || post.trainingShort.length || post.doubleShort
                       ? 1
                       : 0;
             return post;
@@ -1868,13 +1936,14 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
 
     const TABS = [['posts', 'Posten en personeel'], ['trainings', 'Opleidingen'], ['presets', 'Inzetvoorstellen'], ['cover', 'Dekking']];
     const savedTab = load('view').tab;
-    const state = { tab: TABS.some(([id]) => id === savedTab) ? savedTab : 'posts', list: 'add', season: '', presetText: '', showIgnored: false, region: '', unit: '', coverView: 'map', showFree: false, allSteps: false, text: '', dispatch: '', type: '', shortOnly: false, waitOnly: false, hiringOnly: false, staleOnly: false, sort: 'level', dir: -1, open: new Set() };
+    const state = { tab: TABS.some(([id]) => id === savedTab) ? savedTab : 'posts', list: 'add', season: '', presetText: '', showIgnored: false, region: '', unit: '', coverView: 'map', showFree: false, allSteps: false, text: '', dispatch: '', type: '', shortOnly: false, waitOnly: false, hiringOnly: false, idleOnly: false, staleOnly: false, sort: 'level', dir: -1, open: new Set() };
     const button = el('button', { id: 'mko-btn', type: 'button', onclick: () => toggle(true) }, 'Overzicht');
     const status = el('span', { className: 'mko-muted' });
     const search = el('input', { type: 'search', placeholder: 'Zoek post of voertuig', oninput: e => { state.text = e.target.value.toLowerCase(); render(); } });
     const dispatchSelect = el('select', { onchange: e => { state.dispatch = e.target.value; render(); } });
     const typeSelect = el('select', { onchange: e => { state.type = e.target.value; render(); } });
     const shortBox = el('input', { type: 'checkbox', onchange: e => { state.shortOnly = e.target.checked; render(); } });
+    const idleBox = el('input', { type: 'checkbox', onchange: e => { state.idleOnly = e.target.checked; render(); } });
     const hiringBox = el('input', { type: 'checkbox', onchange: e => { state.hiringOnly = e.target.checked; render(); } });
     const staleBox = el('input', { type: 'checkbox', onchange: e => { state.staleOnly = e.target.checked; render(); } });
     const daysInput = el('input', { type: 'number', min: 1, max: 90, value: staleDays(), onchange: e => {
@@ -1940,6 +2009,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
     const postsBar = el('div', { className: 'mko-bar' }, search, dispatchSelect, typeSelect,
         el('label', {}, shortBox, ' Alleen posten met aandachtspunt'),
         el('label', {}, waitBox, ' Alleen voertuigen buiten dienst met opleidingseis'),
+        el('label', {}, idleBox, ' Alleen opgeleid personeel zonder voertuig'),
         el('label', {}, hiringBox, ' Alleen te weinig personeel zonder werving'),
                     el('label', {}, staleBox, ' Alleen gewijzigde posten met oude gegevens'),
             el('label', {}, 'Waarschuw na ', daysInput, ' dagen'),
@@ -2043,7 +2113,19 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             line(t.have < t.active ? 'mko-bad' : 'mko-warn',
                 `${t.name}: tekort ${t.need - t.have} (${t.have} van ${t.need}${t.busy ? `, ${t.busy} in opleiding` : ''})`));
         if (p.ready) line('mko-good', `Genoeg opgeleid personeel om voertuigen buiten dienst vol te bezetten${p.toAssign ? `, nog ${p.toAssign} toe te wijzen` : ''}`);
-        else if (!p.trainingShort.length) line('', 'Opleidingen voldoende');
+        else if (!p.trainingShort.length && !p.doubleShort) line('', 'Opleidingen voldoende');
+        if (p.doubleShort)
+            line('mko-warn', `Samen ${p.doubleShort} te kort: mensen met meer opleidingen kunnen maar op één voertuig (${p.doubleCourses.join(', ')})`);
+        const free = c => p.freeSeats[c];
+        if (p.idle.length)
+            line(p.idle.some(x => x.courses.some(free)) ? 'mko-warn' : 'mko-muted',
+                `Opgeleid zonder voertuig: ${perCourse(p.idle).map(([c, n]) => `${c} ${n}${free(c) ? ` (${free(c)} ${free(c) === 1 ? 'plek' : 'plekken'} vrij)` : ''}`).join(', ')}`);
+        if (p.misplaced.length)
+            line('mko-warn', `Op een ander voertuig terwijl er plek is: ${perCourse(p.misplaced, free).map(([c, n]) => `${c} ${n}`).join(', ')}`);
+        if ((p.idle.length || p.misplaced.length) && p.changes.length)
+            line('mko-muted', 'Sinds het inlezen is er iets gewijzigd. Lees de post opnieuw in voor de juiste namen.');
+        if (!p.learned.trained && Object.keys(p.learned.counts).length)
+            line('mko-muted', 'Lees opnieuw in om te zien wie geen voertuig heeft.');
         if (p.trainees.length) line('', `Nu in opleiding: ${p.trainees.length}`);
         // Alleen als het script zelf niemand in opleiding herkent.
         const statuses = p.trainees.length ? [] : Object.entries(p.learned.statuses ?? {});
@@ -2182,18 +2264,9 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             parts.push(el('p', {}, el('b', {}, 'Opgeleid personeel: '),
                 list.map(([n, c]) => `${n} ${c}${(p.needs[n] ?? 0) + (p.laterNeeds[n] ?? 0) ? ` (nodig ${(p.needs[n] ?? 0) + (p.laterNeeds[n] ?? 0)})` : ''}`).join(', ') || 'niemand'));
         }
-        if (p.learned?.check)
-            parts.push(el('p', {}, 'Is er iemand in opleiding die hier ontbreekt? ',
-                el('button', { type: 'button', onclick: async e => {
-                    const button = e.currentTarget;
-                    const text = JSON.stringify(p.learned.check, null, 1);
-                    try {
-                        await navigator.clipboard.writeText(text);
-                        button.textContent = 'Gekopieerd';
-                    } catch {
-                        button.replaceWith(el('textarea', { value: text, rows: 8, style: 'width:100%' }));
-                    }
-                } }, 'Kopieer controlegegevens')));
+        const names = (title, list, text) => list.length && parts.push(el('p', {}, el('b', {}, title), list.map(text).join(', ')));
+        names('Opgeleid zonder voertuig: ', p.idle, x => `${x.name} (${x.courses.join(', ')})`);
+        names('Opgeleid, maar op een ander voertuig terwijl er plek is: ', p.misplaced, x => `${x.name} (${x.courses.join(', ')}, nu op ${x.bound})`);
         if (p.trainees.length)
             parts.push(el('p', {}, el('b', {}, 'In opleiding: '),
                 p.trainees.map(x => `${x.name} (${x.course || 'onbekende opleiding'}, ${endText(x)})`).join(', ')));
@@ -2652,8 +2725,8 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         if (panel.hidden) return;
 
         status.textContent = busy ? 'Bezig met ophalen...'
-            : error || (fetchedAt ? `Bijgewerkt om ${new Date(fetchedAt).toLocaleTimeString('nl-NL')}` : '');
-        status.className = error && !busy ? 'mko-bad' : 'mko-muted';
+            : error || (storageFull && 'Bewaren mislukt: de opslag van je browser voor deze site is vol.') || (fetchedAt ? `Bijgewerkt om ${new Date(fetchedAt).toLocaleTimeString('nl-NL')}` : '');
+        status.className = (error || storageFull) && !busy ? 'mko-bad' : 'mko-muted';
         const running = schoolingBox(all);
         const staleCount = posts.filter(p => p.stale).length;
         const counts = { posts: [urgent && `${urgent} tekort`, staleCount && `${staleCount} opnieuw inlezen`].filter(Boolean).join(', '), trainings: [runningTotal && `${runningTotal} lopend`, doneCount && `${doneCount} klaar`].filter(Boolean).join(', '), presets: presets && missions && comparePresets().add.filter(r => !r.ignored).length };
@@ -2689,8 +2762,9 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             .filter(p =>
                 (!state.dispatch || p.dispatch === state.dispatch) &&
                 (!state.type || p.type === state.type) &&
-                (!state.shortOnly || p.level > 0 || p.stale) &&
+                (!state.shortOnly || p.level > 0 || p.stale || p.misplaced.length || p.idle.some(x => x.courses.some(c => p.freeSeats[c]))) &&
                 (!state.waitOnly || p.hasLater) &&
+                (!state.idleOnly || p.idle.length || p.misplaced.length) &&
                 (!state.hiringOnly || p.hiringShort === 2) &&
                 (!state.staleOnly || p.stale) &&
                 (!state.text || [p.name, ...p.vehicles.flatMap(v => [v.name, v.type, v.own ?? ''])]
@@ -2702,12 +2776,16 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
             });
 
         // Alleen posten waar opleidingen ertoe doen en waarvan de gegevens ontbreken of verouderd zijn.
+        const old = p => !!p.learned && !p.learned.trained && Object.keys(p.learned.counts).length > 0;
+        // Er is toegewezen of verplaatst sinds het inlezen. Mag meteen opnieuw, als de vorige poging lukte.
+        const moved = p => p.idle.length + p.misplaced.length > 0 && p.changes.length > 0 && p.learned.at >= (readNow.get(p.id) ?? 0) - 60 * 1000;
+        const freeTotal = p => Object.values(p.freeSeats).some(n => n > 0);
         const outdated = p =>
-            !p.learned || p.stale || p.learned.reread || p.learned.staff !== p.staff ||
+            !p.learned || old(p) || p.stale || p.learned.reread || p.learned.staff !== p.staff ||
             p.people.some(x => x.end <= Date.now() && x.end > p.learned.at);
         queue = shown
-            .filter(p => (p.stale || p.learned?.reread || p.hasLater || Object.keys(p.needs).length) && !justRead(p.id) && outdated(p))
-            .sort((a, b) => b.stale - a.stale || !!a.learned - !!b.learned || a.name.localeCompare(b.name, 'nl', { numeric: true }));
+            .filter(p => moved(p) || ((p.stale || p.learned?.reread || p.hasLater || old(p) || Object.keys(p.needs).length) && !justRead(p.id) && outdated(p)))
+            .sort((a, b) => b.stale - a.stale || !!a.learned - !!b.learned || freeTotal(b) - freeTotal(a) || a.name.localeCompare(b.name, 'nl', { numeric: true }));
         nextButton.disabled = reading || !queue.length;
         nextButton.textContent = queue.length ? `Lees volgende post in (nog ${queue.length})` : 'Alle posten ingelezen';
 
