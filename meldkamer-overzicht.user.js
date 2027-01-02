@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.19.0
+// @version      0.20.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -111,7 +111,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.19.0', heads, columns: [], rows: [] };
+        const check = { version: '0.20.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -1043,32 +1043,54 @@
         const start = new Date(m?.additional?.date_start);
         return (start - Date.UTC(start.getUTCFullYear(), 0, 1)) / (24 * 60 * 60 * 1000);
     };
-    // Kiest een kolom met ruimte. Seizoensmeldingen komen bij voorstellen uit dezelfde tijd van het jaar,
-    // de rest achter het voorgaande nummer. Geeft 0 als alle kolommen vol zijn.
+    const byNumber = (a, b) => parseInt(a, 10) - parseInt(b, 10) || a.localeCompare(b, 'nl', { numeric: true });
+    // Kiest een kolom, met uitleg als er iets niet past. Kolom 0 betekent: geen plek.
     const columnFor = (m, category, byId, self) => {
         const inside = presets.filter(p => p.id !== self && p.column && clean(categories[p.aao_category_id]) === category);
         const count = c => inside.filter(p => +p.column === c).length;
         const free = PRESET_COLUMNS.filter(c => count(c) < COLUMN_MAX);
-        if (!free.length) return 0;
-        const number = x => parseInt(x.id, 10);
-        const known = inside.map(p => ({ column: +p.column, m: byId.get(presetNumber(p.caption, byId)) })).filter(x => x.m);
-        let near;
+        const known = inside.map(p => ({ column: +p.column, id: presetNumber(p.caption, byId) }))
+            .map(x => ({ ...x, m: byId.get(x.id) })).filter(x => x.m);
+        const id = String(m.id);
+
+        // Seizoensmeldingen komen bij voorstellen uit dezelfde tijd van het jaar.
         if (category === SEASON && seasonal(m)) {
+            if (!free.length) return { column: 0, notes: [`alle ${PRESET_COLUMNS.length} kolommen van categorie ${category} hebben al ${COLUMN_MAX} voorstellen of meer, kies zelf een kolom`] };
             const apart = x => {
                 const days = Math.abs(startDay(x.m) - startDay(m));
                 return Math.min(days, 365 - days);
             };
+            const distance = x => Math.abs(parseInt(x.id, 10) - parseInt(id, 10));
             const close = known.filter(x => seasonal(x.m)).map(x => ({ ...x, days: apart(x) }))
-                .sort((a, b) => a.days - b.days || Math.abs(number(a.m) - number(m)) - Math.abs(number(b.m) - number(m)));
-            near = close[0]?.column;
+                .sort((a, b) => a.days - b.days || distance(a) - distance(b));
+            let near = close[0]?.column ?? 1;
             // Is die kolom vol, dan liever een andere kolom uit dezelfde weken of een lege kolom dan een ander seizoen.
-            if (near && !free.includes(near)) near = close.find(x => x.days <= 21 && free.includes(x.column))?.column ?? free.find(c => !count(c)) ?? near;
-        } else {
-            known.sort((a, b) => number(a.m) - number(b.m));
-            near = (known.filter(x => number(x.m) <= number(m)).pop() ?? known[0])?.column;
+            if (!free.includes(near)) near = close.find(x => x.days <= 21 && free.includes(x.column))?.column ?? free.find(c => !count(c)) ?? near;
+            return { column: free.find(c => c >= near) ?? free.at(-1), notes: [] };
         }
-        near ??= 1;
-        return free.find(c => c >= near) ?? free.at(-1);
+
+        // Andere meldingen staan op nummer. De plek in de volledige lijst bepaalt de kolom,
+        // zodat er ruimte blijft voor nummers die later worden toegevoegd.
+        const all = [...new Set([id, ...known.map(x => x.id),
+            ...[...byId.values()].filter(x => !String(x.id).includes('/') && categoryFor(x) === category).map(x => String(x.id))])].sort(byNumber);
+        const size = Math.max(COLUMN_MAX, Math.ceil(all.length / PRESET_COLUMNS.length));
+        const planned = x => Math.floor(all.indexOf(x) / size) + 1;
+        // Volgt de categorie deze indeling grotendeels en past alles erin, dan tellen de uitzonderingen niet mee als grens.
+        const fitting = known.filter(x => x.column === planned(x.id));
+        const limits = size === COLUMN_MAX && fitting.length >= known.length * 0.7 ? fitting : known;
+        const low = Math.max(1, ...limits.filter(x => byNumber(x.id, id) <= 0).map(x => x.column));
+        const high = Math.min(PRESET_COLUMNS.length, ...limits.filter(x => byNumber(x.id, id) > 0).map(x => x.column));
+        const want = planned(id);
+        // Staan de voorstellen zelf niet op volgorde, dan het voorgaande nummer volgen.
+        const before = limits.filter(x => byNumber(x.id, id) <= 0).sort((a, b) => byNumber(a.id, b.id)).pop();
+        const range = low <= high ? PRESET_COLUMNS.filter(c => c >= low && c <= high) : [before.column];
+        const nearest = list => [...list].sort((a, b) => Math.abs(a - want) - Math.abs(b - want))[0];
+        const column = nearest(range.filter(c => free.includes(c))) ?? nearest(range);
+        const notes = [];
+        const wrong = known.filter(x => (byNumber(x.id, id) < 0 && x.column > column) || (byNumber(x.id, id) > 0 && x.column < column));
+        if (wrong.length) notes.push(`niet oplopend: ${wrong.slice(0, 5).map(x => `${x.id} staat in kolom ${x.column}`).join(', ')}${wrong.length > 5 ? ` en nog ${wrong.length - 5}` : ''}`);
+        if (count(column) >= COLUMN_MAX) notes.push(`kolom ${column} heeft hiermee ${count(column) + 1} voorstellen, zodat de nummers oplopend blijven`);
+        return { column, notes };
     };
 
     const openFilled = r => {
@@ -1087,8 +1109,9 @@
         const current = r.preset && clean(categories[r.preset.aao_category_id]);
         const target = plan.category ?? current;
         if (target && Object.keys(categories).length && !(r.preset?.column && target === current)) {
-            plan.column = columnFor(r.mission, target, byId, r.preset?.id);
-            if (!plan.column) plan.notes = [...plan.notes, `alle ${PRESET_COLUMNS.length} kolommen van categorie ${target} hebben al ${COLUMN_MAX} voorstellen of meer, kies zelf een kolom`];
+            const choice = columnFor(r.mission, target, byId, r.preset?.id);
+            plan.column = choice.column;
+            plan.notes = [...plan.notes, ...choice.notes];
         }
         save('fill', { ...plan, id: r.id, title: `${r.id} ${r.mission.name}`, at: Date.now() });
         // Steeds een nieuw tabblad, zodat een formulier dat je nog niet hebt opgeslagen blijft staan.
