@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Meldkamer Overzicht
 // @namespace    meldkamer-overzicht
-// @version      0.17.0
+// @version      0.18.0
 // @description  Alleen-lezen overzicht van posten, personeel, voertuigen, opleidingen, inzetvoorstellen en dekking per veiligheidsregio voor meldkamerspel.com. Voert geen spelhandelingen uit.
 // @match        https://www.meldkamerspel.com/*
 // @match        https://politie.meldkamerspel.com/*
@@ -111,7 +111,7 @@
         const heads = [...table.querySelectorAll('thead th')].map(th => clean(th.textContent).toLowerCase());
         const statusColumn = heads.includes('status') ? heads.indexOf('status') : 4;
         // Voor de controleknop: opbouw van de tabel, zonder namen van personeel.
-        const check = { version: '0.17.0', heads, columns: [], rows: [] };
+        const check = { version: '0.18.0', heads, columns: [], rows: [] };
         const now = Date.now();
         const people = load('people');
         const counts = {};
@@ -305,14 +305,23 @@
 
     // ---------- Tekorten op het scherm van een opleiding ----------
 
-    // Per post en opleiding: [nodig voor voertuigen in dienst, nodig voor alle voertuigen].
+    // Hoeveel opgeleide mensen vraagt een voertuig: { opleiding: [minimaal, vol] }.
+    // Bij één opleiding moet de hele bemanning die hebben (zo staat het in LSS-Manager), dus vol = de maximale
+    // bemanning. Bij meer opleidingen (zoals de KW-boot) geldt per opleiding het vaste aantal.
+    const crewNeeds = (needs, max) => {
+        const list = Object.entries(needs ?? {});
+        return Object.fromEntries(list.map(([name, n]) => [name, [Math.min(n, max), list.length === 1 ? max : Math.min(n, max)]]));
+    };
+
+    // Per post en opleiding: [minimaal nodig voor voertuigen in dienst, nodig om alle voertuigen vol te bezetten].
     const saveNeeds = (list, at) => {
         const posts = {};
-        list.forEach(v => Object.entries(BASE.v[v.vehicle_type]?.[3] ?? {}).forEach(([name, n]) => {
-            if (!n) return;
+        list.forEach(v => Object.entries(crewNeeds(BASE.v[v.vehicle_type]?.[3],
+            v.max_personnel_override ?? BASE.v[v.vehicle_type]?.[2])).forEach(([name, [least, full]]) => {
+            if (!full) return;
             const need = ((posts[v.building_id] ??= {})[name] ??= [0, 0]);
-            need[1] += n;
-            if (v.fms_real !== STATUS_UIT_DIENST) need[0] += n;
+            need[1] += full;
+            if (v.fms_real !== STATUS_UIT_DIENST) need[0] += least;
         }));
         save('needs', { at, posts });
     };
@@ -722,7 +731,10 @@
                 incomplete: false,
                 people: people.filter(x => x.post === b.id),
                 needs: {},
+                leastNeeds: {},
                 laterNeeds: {},
+                crew: 0,
+                toAssign: 0,
                 learned: trainings[b.id],
                 vehicles: [],
             };
@@ -748,17 +760,22 @@
                 if (!type.known) post.incomplete = true;
                 post.min += Math.min(type.min, max || type.min);
                 post.max += max;
+                // Voertuigen met een opleidingseis moeten vol zitten, voor de rest volstaat de minimale bezetting.
+                const crew = Object.entries(crewNeeds(type.needs, max));
+                post.crew += crew.length ? max : Math.min(type.min, max || type.min);
                 if (!active) {
                     post.outOfService++;
-                    Object.entries(type.needs).forEach(
-                        ([name, n]) => (post.laterNeeds[name] = (post.laterNeeds[name] ?? 0) + n)
+                    if (crew.length) post.toAssign += Math.max(0, max - assigned);
+                    crew.forEach(
+                        ([name, [, n]]) => (post.laterNeeds[name] = (post.laterNeeds[name] ?? 0) + n)
                     );
                     return;
                 }
                 if (short) post.underAssigned++;
-                Object.entries(type.needs).forEach(
-                    ([name, n]) => (post.needs[name] = (post.needs[name] ?? 0) + n)
-                );
+                crew.forEach(([name, [least, full]]) => {
+                    post.needs[name] = (post.needs[name] ?? 0) + full;
+                    post.leastNeeds[name] = (post.leastNeeds[name] ?? 0) + least;
+                });
             });
             // Eén totaal per opleiding: voertuigen in dienst en buiten dienst samen.
             post.trainees = post.people.filter(x => !(x.end <= now));
@@ -770,8 +787,9 @@
             post.trainingShort = post.learned
                 ? [...new Set([...Object.keys(post.needs), ...Object.keys(post.laterNeeds)])]
                       .map(name => {
-                          const active = post.needs[name] ?? 0;
-                          const need = active + (post.laterNeeds[name] ?? 0);
+                          // active = minimaal nodig voor wat in dienst is, need = alles vol bezet.
+                          const active = post.leastNeeds[name] ?? 0;
+                          const need = (post.needs[name] ?? 0) + (post.laterNeeds[name] ?? 0);
                           // Wie na het inlezen klaar kwam, telt al mee.
                           const finished = post.people.filter(x => x.end <= now && x.end > post.learned.at);
                           const have = (post.learned.counts[name] ?? 0) + count(finished, name);
@@ -782,7 +800,7 @@
             const activeShort = post.trainingShort.some(t => t.have < t.active);
             post.ready =
                 post.hasLater && !!post.learned && !post.trainingShort.length &&
-                !post.incomplete && post.staff >= post.min;
+                !post.incomplete && post.staff >= post.crew;
             // Werving: 2 = niet actief bij te weinig personeel, 1 = niet actief en niet alles is vol te bezetten.
             const lack = post.staff < post.min ? 2 : post.staff < post.max ? 1 : 0;
             post.hiringShort = post.hiring.active === false ? lack : 0;
@@ -1951,7 +1969,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         p.trainingShort.forEach(t =>
             line(t.have < t.active ? 'mko-bad' : 'mko-warn',
                 `${t.name}: tekort ${t.need - t.have} (${t.have} van ${t.need}${t.busy ? `, ${t.busy} in opleiding` : ''})`));
-        if (p.ready) line('mko-good', 'Genoeg opgeleid personeel om voertuigen buiten dienst in te zetten');
+        if (p.ready) line('mko-good', `Genoeg opgeleid personeel om voertuigen buiten dienst vol te bezetten${p.toAssign ? `, nog ${p.toAssign} toe te wijzen` : ''}`);
         else if (!p.trainingShort.length) line('', 'Opleidingen voldoende');
         if (p.trainees.length) line('', `Nu in opleiding: ${p.trainees.length}`);
         // Alleen als het script zelf niemand in opleiding herkent.
@@ -2651,7 +2669,7 @@ button.mko-link:focus-visible{outline:2px solid var(--link)}
         body.replaceChildren(
             ...[staleNotice(staleCount), unknownBox(unknown),
                 el('p', { className: 'mko-muted' },
-                    `${shown.length} van ${posts.length} posten. Rood: te weinig personeel of opleidingen voor de minimale bezetting. Oranje: niet alles is vol te bezetten, voor voertuigen buiten dienst ontbreken opleidingen, of er is een onbekend type. Voertuigen buiten dienst (status 6) tellen mee bij het benodigde personeel en in het tekort aan opleidingen. Bij Werving zie je een waarschuwing als er personeel nodig is en de werving niet aanstaat.`),
+                    `${shown.length} van ${posts.length} posten. Rood: te weinig personeel of opleidingen voor de minimale bezetting. Oranje: niet alles is vol te bezetten of er is een onbekend type. Een voertuig met een opleidingseis telt pas als vol wanneer de hele bemanning is opgeleid. Voertuigen buiten dienst (status 6) tellen mee bij het benodigde personeel en in het tekort aan opleidingen. Bij Werving zie je een waarschuwing als er personeel nodig is en de werving niet aanstaat.`),
                 el('table', {}, el('thead', {}, head), el('tbody', {}, ...rows))].filter(Boolean));
         body.scrollTop = scroll;
     }
